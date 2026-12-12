@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-C+uzU8Qq/TqtGWQKx6riyP/JTJihMLSecunmdyYeUUo=' 'sha256-CCkgkMiQkYSiTw1BKH4mlXXT+fWmXKSJTVdD9glvlGY=' 'sha256-HZncZBh+HDnPK8gMqv42AGorKl/yS/FQXJNW6Di2M/I=' 'sha256-I3YIUo9XfXYrXQYz93d22+hyIg+pTm8wQx1nozFlszo=' 'sha256-Jumpx/HAU5mpzaJqp//ds40QvVa5KzFrPDRnfWZ04U8=' 'sha256-Zy2dGbzmJdj6/GtV6anjDkN8nMlPqpy0lyVcykLwnJk=' 'sha256-bueNyzoXKLdJEw9wXweNyLHi7Gv9l+89VxzPKO5ashE=' 'sha256-cmWNFkRqS9HE6N1Drz4dHHwtz1cBcTdiNniwCFx11M4=' 'sha256-uYmCtcDgtVTsl737fD9/3/nj2rnWeEI2P6Knb0f2x14='; style-src 'self' 'sha256-617Fmj+UyFdi/oQ1Bxlh4gHhm8t9MWp77+6CTn4KIFg=' 'sha256-FmyVQTECN1f+We5JkgKDSfgC66j9+B1rnVQ6gbMBb4A=' 'sha256-PhciDwvYU6+ltAwFh5P86ffxhnZKTxAb/462+fu8Zjc=' 'sha256-UimbU7h2vMZ2QIBJLUSRWUFQ+QUb1UwgKyBFXXmByno=' 'sha256-cMYz6XRkXwW6+JSfIei6/g+LgrqgE+CxTlsz7cCFJL0=' 'sha256-ggqUTwm3qquQwgUevrgIl6nqNeGIdS4ZPiXK2udeqMY=' 'sha256-iHHVerXOx1VLcUtzHmAAIOs2R8/7CLi8sa0OR0n6NbE=' 'sha256-izPhtZlO0Xoyqkrbn9BTl6tYL47nA/FfONEfC+CpzDQ=' 'sha256-m0XN/5Y7WvibZ1UpFHNQ9ALTkXEY7NnGzpOM1leQGkA=' 'sha256-pply/xBCGTiqWRyMzCXQF/tQhLHa1TdngjABCdo0bXs='; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https: wss: data: blob:; worker-src 'self'; manifest-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network health</title>
+<meta name="description" content="Every node of the Bitcoin Arena network: its version, roles, bond, Lightning and channels, the federations, gateway seats, liquidity providers, fees and games - read live from the nodes.">
+<!-- THE NETWORK'S HEALTH (kanban #526, 2026-10-19 ~14:15Z: "a health dashboard showing the network, all nodes with their
+     versions, federations, capacity, lnd, channels, liquidity providers und alles was ich vergessen hab"; ~14:17Z "Unter Arena-ui").
+     Nothing new to trust and nothing kept: daily.json names the seats to start from, one seat's census (/roles) names every node,
+     and each node is asked its own public doors - /owner/version, /owner/bond, /dashboard.json (its LND), /liquidity-claim,
+     /gateway-claim. The federations, gateway seats, liquidity seatings, fees, reserves and games come from the seats. Six requests
+     at a time, every 60 s; a node that does not answer in 10 s is red.
+     THE MODERN PAGE (kanban #564): every section drawn by React (./react.js, packages/arena-web/src/health), loaded before the first
+     read; this page reads everything itself and hands each section its data - no drawing of its own (2026-10-21: "no fall backs").
+     KEPT, SO IT OPENS AT ONCE (kanban #686, 2026-10-26): the read is ./network.js, run by this page and every minute by the explorer
+     (src/website/explorer/worker.js, /api/health); a kept copy of the nodes' answers is drawn first and the nodes are asked again only
+     when it is older than 5 minutes - the script below.
+     THE ARENA'S HEADER AND FOOTER (kanban #698, 2026-10-26: "health is missing the header"; #694, #699): /site-chrome.js - the logo, "← Arena"
+     and the menu, the build line and Donate; the line's own "← Bitcoin Arena" is gone (the header's ← does it) -->
+<style>
+  :root { --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #e6edf3; --muted: #8b949e; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --accent: #f7931a; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1280px; margin: 0 auto; padding: 18px 16px 40px; }
+  h1 { font-size: 22px; margin: 0 0 2px; } .lead { color: var(--muted); margin: 0 0 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 0 0 14px; }
+  /* THE SECTIONS FOLDED (2026-10-26, the owner: "include accordions that are closed except network on pageload") */
+  details.card > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary::before { content: '▸'; color: var(--muted); font-size: 13px; transition: transform .15s; }
+  details.card[open] > summary::before { transform: rotate(90deg); }
+  details.card:not([open]) > summary h2 { margin: 0; }
+  .card h2 { font-size: 15px; margin: 0 0 8px; color: var(--accent); text-transform: uppercase; letter-spacing: .04em; }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .fact { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; } .fact b { display: block; font-size: 18px; } .fact span { color: var(--muted); font-size: 12px; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); white-space: nowrap; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; border-top: 0; position: sticky; top: 0; background: var(--panel); }
+  td.wrap { white-space: normal; min-width: 180px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  /* a status with its reasons: a button on every screen, its reasons in a panel at the foot on a tap (kanban #692, 2026-10-26) */
+  button.tip { font: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+  .tip-pop { position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 50; max-height: 60vh; overflow: auto; padding: 14px 16px; border-radius: 12px;
+    background: #10151d; border: 1px solid #2a3442; box-shadow: 0 10px 30px rgba(0,0,0,.55); color: #e8edf3; font-size: 14px; line-height: 1.5; text-align: left; white-space: normal; }
+  .tip-pop.top { top: 56px; bottom: auto; }   /* below the site header (40 px) */
+  .tip-x { position: sticky; top: 0; float: right; width: 32px; height: 32px; margin: -6px -8px 0 8px; border: 0; border-radius: 8px; background: #222c38;
+    color: inherit; font-size: 20px; line-height: 32px; text-align: center; cursor: pointer; } .tip-x:hover { background: #2e3a48; }
+  .tip-pop .tip-text { white-space: pre-wrap; margin: 6px 0; overflow-wrap: anywhere; }
+  .tip-sum { margin: 6px 0 10px; } .tip-rows { list-style: none; margin: 0 0 8px; padding: 0; }
+  .tip-row { display: flex; gap: 10px; align-items: flex-start; padding: 7px 0; border-top: 1px solid #222c38; overflow-wrap: anywhere; }
+  .tip-row small { font-size: 12px; } .tip-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; margin-top: 6px; background: var(--muted); }
+  .tip-dot.ok { background: var(--ok); } .tip-dot.warn { background: var(--warn); } .tip-dot.bad { background: var(--bad); }
+  .tip-dead summary { cursor: pointer; color: var(--muted); padding: 6px 0; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+  .tag { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; margin: 0 3px 2px 0; font-size: 11px; color: var(--muted); }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; color: var(--muted); font-size: 12px; margin-bottom: 12px; }
+  button { background: #1e2833; color: var(--text); border: 1px solid #3a4a5c; border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
+  a { color: var(--accent); }
+  /* the React sections */
+  .facts.r { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+  .facts.r .fact { border-radius: 12px; padding: 12px 14px; background: var(--bg); display: flex; flex-direction: column-reverse; gap: 4px; }
+  .facts.r .fact span { text-transform: uppercase; letter-spacing: .06em; font-weight: 700; font-size: 10.5px; }
+  .facts.r .fact b { font-size: 19px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  button.fold { font-size: 12px; }
+  .machines { display: flex; flex-direction: column; gap: 6px; }
+  .machine { border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
+  button.mhead { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; width: 100%; text-align: left; background: none; border: 0; padding: 4px 0; color: inherit; cursor: pointer; }
+  .cap { display: flex; flex-direction: column; gap: 10px; }
+  .capcard { border: 1px solid var(--line); border-left-width: 4px; border-radius: 10px; padding: 10px 12px; background: var(--bg); }
+  .capcard.ok { border-left-color: var(--ok); } .capcard.warn { border-left-color: var(--warn); } .capcard.bad { border-left-color: var(--bad); }
+  .capcard p { margin: 6px 0 0; }
+  .caphead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; } .caphead .grow { flex: 1; }
+  .pill { font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; }
+  .pill.ok { color: var(--ok); } .pill.warn { color: var(--warn); } .pill.bad { color: var(--bad); } .pill.muted { color: var(--muted); }
+  .loadbar { position: relative; height: 8px; border-radius: 4px; background: var(--line); margin: 8px 70px 0 0; }
+  .loadbar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--ok); } .loadbar i.warn { background: var(--warn); } .loadbar i.bad { background: var(--bad); }
+  .loadbar span { position: absolute; right: -70px; top: -5px; width: 62px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .capnet { padding: 6px 2px 0; }
+  .tbar { display: inline-block; width: 110px; height: 6px; background: var(--line); border-radius: 3px; vertical-align: middle; position: relative; overflow: hidden; }
+  .tbar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--warn); } .tbar i.ok { background: var(--ok); }
+  .strong { font-weight: 700; }
+  td span[title] { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }   /* a status with its why (kanban #692) */
+  /* kanban #3996: a strict page has no style attribute (no 'unsafe-hashes'), so the cards' notes are a class */
+  .card-note { font-size: 12px; margin: -4px 0 8px; }
+</style>
+</head>
+<body>
+<script src="/site-chrome.js"></script>
+<main>
+  <h1>Network health</h1>
+  <p class="lead">Every node of the Bitcoin Arena network (testnet4), read from the nodes themselves - nothing here is trusted beyond what each node signs or answers. The answers are kept, so the page opens at once; it says how old they are.</p>
+  <div class="bar"><span id="read">reading …</span><button id="again" type="button">Read again</button><span>asked again when older than 5 min · <span class="dot ok"></span>fine <span class="dot warn"></span>look at it <span class="dot bad"></span>wrong or not answering</span></div>
+  <details class="card" open><summary><h2>Network</h2></summary><div id="network"></div></details>
+  <details class="card"><summary><h2>Nodes</h2></summary><div class="scroll" id="nodes"></div></details>
+  <details class="card"><summary><h2>Machines</h2></summary><div class="scroll" id="machines"></div></details>
+  <details class="card"><summary><h2>Capacity</h2></summary><div id="capacity"></div></details>
+  <details class="card"><summary><h2>Federations</h2></summary><div class="scroll" id="feds"></div></details>
+  <details class="card"><summary><h2>Waiting for a founding</h2></summary><div class="muted card-note">guardian-capable nodes that guard no OPEN federation - ten of them found the next one. Ready = its guardian waits in setup</div><div id="founding-facts"></div><div class="scroll" id="founding"></div></details>
+  <details class="card"><summary><h2>Gateway seats</h2></summary><div class="scroll" id="gateways"></div></details>
+  <details class="card"><summary><h2>Pending gateways</h2></summary><div class="scroll" id="gw-pending"></div></details>
+  <details class="card"><summary><h2>What the network waits for</h2></summary><div class="muted card-note">grids waiting for their beacon block, peg-ins confirming - as each node reads its own chain (GET /pending)</div><div class="scroll" id="pending"></div></details>
+  <details class="card"><summary><h2>Transactions on their way <span id="txs-count" class="muted"></span></h2></summary><div class="muted card-note">every grid publication, peg-in, bond and advertisement update the nodes see in their mempool or last 12 blocks, with the unconfirmed or same-block parents they spent - the same list the mining view tracks (GET /pending, txs)</div><div class="scroll" id="pending-txs"></div></details>
+  <details class="card"><summary><h2>Liquidity providers</h2></summary><div class="scroll" id="liquidity"></div></details>
+  <details class="card"><summary><h2>Lightning (LND) per node</h2></summary><div class="scroll" id="lnd"></div></details>
+  <details class="card"><summary><h2>Apps</h2></summary><div class="scroll" id="apps"></div></details>
+  <details class="card"><summary><h2>Fees in force</h2></summary><div id="fees"></div></details>
+  <!-- WHICH SITE EARNED WHAT (kanban #675: "In health there is a section which site earned what") -->
+  <details class="card"><summary><h2>Referral programs</h2></summary><div class="scroll" id="referral"></div></details>
+</main>
+<script>
+// THE PAGE AT ONCE (kanban #686, 2026-10-26: "health is very very slow to load. Cache all the data in the background and if data is outdated
+// show it instead that its older than 5 minutes. right now it's unusable." - measured that morning: 8 to 38 s and 437 requests before the
+// last card, a seat that did not answer /roles holding every node row for 10 s). The read is ./network.js; this page draws a kept copy first
+// and asks the nodes only when no copy is fresh:
+//   1. this browser's copy of its last read (localStorage), drawn before anything is asked
+//   2. the explorer's copy (explorer.bitcoinarena.io/api/health, read from the nodes every minute), drawn when it is newer
+//   3. older than 5 minutes (or "Read again"): the nodes asked live, behind the copy on screen - the cards change once, when every
+//      answer is in; with no copy at all they fill as the nodes answer, as before
+// The line above the cards says how old what it shows is, and "refreshing …" while a read runs.
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const KEEP = 'arena-health-copy', STALE_MS = 5 * 60000, EVERY_MS = 60000;
+  const COPY_URL = 'https://explorer.bitcoinarena.io/api/health';
+  let H = null, N = null, health = null, shown = null, held = null, refreshing = false, failed = '';
+  const keepRead = () => { try { return JSON.parse(localStorage.getItem(KEEP) || 'null'); } catch { return null; } };
+  const keepWrite = (snap) => { try { localStorage.setItem(KEEP, JSON.stringify(snap)); } catch { /* full or blocked: the next visit reads the explorer's */ } };
+  const ago = (ms) => { const m = Math.floor((Date.now() - ms) / 60000); return m < 1 ? 'less than a minute ago' : m < 120 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
+  // THE LINE: what is on screen and how old it is; older than 5 minutes it says so in yellow
+  function stamp() {
+    if (!shown) return;
+    const at = N.ageOf(shown), old = Date.now() - at > STALE_MS;
+    const text = `Data from ${ago(at)} (${new Date(at).toISOString().slice(11, 16)} UTC)${refreshing ? ', refreshing …' : failed ? ` · ${failed}` : ''}`;
+    H.draw($('read'), 'line', { text, warn: old && !failed, bad: old && !!failed });
+  }
+  // a copy drawn by the page's own read, from its answers (no node asked); its draws held and let go together
+  async function show(snap) {
+    held = [];
+    const ok = await health.read({ transport: N.replay(snap), daily: async () => snap.daily, atMs: N.ageOf(snap), tips: snap.tips || (shown && shown.tips) || [] });
+    const draws = held; held = null;
+    if (!ok) return false;
+    for (const d of draws) H.draw(...d);
+    shown = snap; stamp();
+    return true;
+  }
+  // the nodes asked now: behind what is on screen when there is something, else drawn as they answer
+  async function refresh() {
+    if (refreshing) return;
+    refreshing = true; failed = ''; stamp();
+    const rec = N.recorder(), atMs = Date.now();
+    let daily = null;
+    held = shown ? [] : null;
+    const ok = await health.read({ transport: rec.transport, daily: async () => (daily = await (await fetch('../daily.json', { cache: 'no-store' })).json()), atMs, tips: (shown && shown.tips) || [] });
+    const draws = held; held = null; refreshing = false;
+    if (ok) {
+      for (const d of draws || []) H.draw(...d);
+      shown = { atMs, daily, answers: N.keepable(rec.answers, health.spare()), tips: health.tips() }; keepWrite(shown);
+    } else if (ok === false) failed = 'could not read the nodes just now';
+    stamp();
+  }
+  // the explorer's copy, when it is newer than what is on screen
+  async function fromExplorer() {
+    try {
+      const r = await fetch(COPY_URL, { signal: AbortSignal.timeout(8000), cache: 'no-store' });
+      if (!r.ok) return;
+      const snap = await r.json();
+      if (snap && snap.answers && snap.daily && snap.complete !== false && (!shown || N.ageOf(snap) > N.ageOf(shown))) await show(snap);
+    } catch { /* the explorer is down: the nodes are asked */ }
+  }
+  async function tick() {
+    await fromExplorer();
+    if (!shown || Date.now() - N.ageOf(shown) > STALE_MS) await refresh();
+    else stamp();
+  }
+  (async () => {
+    await import('./react.js'); H = window.ArenaHealth;
+    N = await import('./network.js');
+    // every draw of the read goes through here: held back while a copy or a refresh is read behind the cards on screen
+    health = N.makeHealth({ H: { ...H, draw: (el, kind, props) => (held ? held.push([el, kind, props]) : H.draw(el, kind, props)) }, $, window });
+    const mine = keepRead();
+    // one read at a time: a copy, the explorer's, a refresh - each after the one before
+    let chain = Promise.resolve();
+    const run = (f) => { chain = chain.then(f).catch(() => {}); };
+    run(async () => { if (mine && mine.answers) await show(mine); });
+    run(tick);
+    $('again').onclick = () => { if (!refreshing) run(refresh); };
+    setInterval(() => run(tick), EVERY_MS); setInterval(stamp, 30000);
+  })();
+})();
+</script>
+</body>
+</html>

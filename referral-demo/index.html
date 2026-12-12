@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-C+uzU8Qq/TqtGWQKx6riyP/JTJihMLSecunmdyYeUUo=' 'sha256-CCkgkMiQkYSiTw1BKH4mlXXT+fWmXKSJTVdD9glvlGY=' 'sha256-HZncZBh+HDnPK8gMqv42AGorKl/yS/FQXJNW6Di2M/I=' 'sha256-I3YIUo9XfXYrXQYz93d22+hyIg+pTm8wQx1nozFlszo=' 'sha256-Jumpx/HAU5mpzaJqp//ds40QvVa5KzFrPDRnfWZ04U8=' 'sha256-Zy2dGbzmJdj6/GtV6anjDkN8nMlPqpy0lyVcykLwnJk=' 'sha256-bueNyzoXKLdJEw9wXweNyLHi7Gv9l+89VxzPKO5ashE=' 'sha256-cmWNFkRqS9HE6N1Drz4dHHwtz1cBcTdiNniwCFx11M4=' 'sha256-uYmCtcDgtVTsl737fD9/3/nj2rnWeEI2P6Knb0f2x14='; style-src 'self' 'sha256-617Fmj+UyFdi/oQ1Bxlh4gHhm8t9MWp77+6CTn4KIFg=' 'sha256-FmyVQTECN1f+We5JkgKDSfgC66j9+B1rnVQ6gbMBb4A=' 'sha256-PhciDwvYU6+ltAwFh5P86ffxhnZKTxAb/462+fu8Zjc=' 'sha256-UimbU7h2vMZ2QIBJLUSRWUFQ+QUb1UwgKyBFXXmByno=' 'sha256-cMYz6XRkXwW6+JSfIei6/g+LgrqgE+CxTlsz7cCFJL0=' 'sha256-ggqUTwm3qquQwgUevrgIl6nqNeGIdS4ZPiXK2udeqMY=' 'sha256-iHHVerXOx1VLcUtzHmAAIOs2R8/7CLi8sa0OR0n6NbE=' 'sha256-izPhtZlO0Xoyqkrbn9BTl6tYL47nA/FfONEfC+CpzDQ=' 'sha256-m0XN/5Y7WvibZ1UpFHNQ9ALTkXEY7NnGzpOM1leQGkA=' 'sha256-pply/xBCGTiqWRyMzCXQF/tQhLHa1TdngjABCdo0bXs='; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https: wss: data: blob:; worker-src 'self'; manifest-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rock Paper Scissors · a referral demo</title>
+<meta name="description" content="A site that hosts Bitcoin Arena's Rock Paper Scissors and earns from the games played on it.">
+<link rel="icon" href="/favicon.ico">
+<!-- A SITE THAT HOSTS OUR GAME (kanban #675, 2026-10-25: "Build a demo page that hosts our rps game and refers new users"): what a third party
+     puts on its own site - Rock Paper Scissors in a frame, its referral program's key in the frame's link. The program is "Demo Rock Paper
+     Scissors" on testnet4 seat 2 (its key below); a ?ref=<key> on this page's address shows the same page for another program.
+     THE GAME AS THIS SITE'S OWN, NOT A FRAME (kanban #678, 2026-10-26: "It shouldn't be just an iframe that is basically stealing a game. The
+     demo site should take rps and take it as its own, embedding the code. Not an iframe."): the embed kit (/arena-embed.js) brings the Arena's
+     engine and the game's client into the div below - the snippet the Referral Program page and the owner area's Referrer hand out.
+     THE WALLET ON THE ARENA'S ORIGIN (kanban #3531, feedback #392): the kit now runs the engine in a frame of the Arena site, so a host page's
+     scripts never read the player's seed; the snippet is unchanged.
+     THE WAY BACK TO THE GAMES (kanban #697, 2026-10-26: "referral pages is missing a option to return to the games"; #694, #699): the Arena's
+     header and footer (/site-chrome.js) above and below the demo site - it is a page of the Arena's site that only stands for another. -->
+<style>
+  :root { --bg: #0b0d12; --panel: #131722; --line: #232a38; --text: #eef1f6; --dim: #95a0b2; --accent: #7c5cff; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 400 16px/1.55 Inter, system-ui, -apple-system, sans-serif; }
+  header.demo { border-bottom: 1px solid var(--line); background: linear-gradient(180deg, rgba(124,92,255,.14), transparent); }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 0 16px; }
+  header.demo .wrap { display: flex; align-items: center; gap: 12px; height: 60px; }
+  .logo { width: 30px; height: 30px; border-radius: 9px; background: conic-gradient(from 120deg, var(--accent), #2fd3c8, var(--accent)); }
+  header.demo b { font: 700 18px system-ui; } header.demo span { color: var(--dim); font-size: 14px; margin-left: auto; }
+  h1 { font: 700 clamp(24px, 4vw, 34px)/1.2 system-ui; margin: 26px 0 6px; }
+  p { color: var(--dim); margin: 0 0 16px; max-width: 760px; }
+  .game { border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: #000; height: min(760px, calc(100vh - 191px)); min-height: 560px; }
+  .note { margin: 14px 0 30px; font-size: 14px; } .note a { color: #b9a8ff; }
+  code { font: 12px "JetBrains Mono", ui-monospace, monospace; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<script src="/site-chrome.js"></script>
+<header class="demo"><div class="wrap"><i class="logo"></i><b>Game Night</b><span>a demo site</span></div></header>
+<main class="wrap">
+  <h1>Rock Paper Scissors for bitcoin</h1>
+  <p>This page stands for someone else's website. The game below runs on Bitcoin Arena. Every game played here pays this site's referral program 10% of the nodes' fee. Players pay the same as anywhere else.</p>
+  <div class="game" id="arena-game"></div>
+  <p class="note">Referral program: <b id="program">Demo Rock Paper Scissors</b> · key <code id="key"></code><br>
+    Want this on your site? <a href="/referral/">Referral Program</a> shows how.</p>
+</main>
+<script>
+  // the program this page refers players under: its own, or the one a ?ref= names
+  (function () {
+    var DEMO = '023a27deba6f71278b777a1ab70e441ba896d34c1d9a3c12e8fbb8a1ae1e9445f6';
+    var ref = null;
+    try { ref = new URLSearchParams(location.search).get('ref'); } catch (e) { ref = null; }
+    var key = ref && /^0[23][0-9a-f]{64}$/i.test(ref) ? ref.toLowerCase() : DEMO;
+    if (key !== DEMO) document.getElementById('program').textContent = 'yours';
+    document.getElementById('key').textContent = key.slice(0, 16) + '…';
+    // the kit's snippet, with this page's program: <script src=".../arena-embed.js" data-game data-ref data-target>
+    var kit = document.createElement('script');
+    kit.src = '/arena-embed.js';
+    kit.setAttribute('data-game', 'rock-paper-scissors');
+    kit.setAttribute('data-ref', key);
+    kit.setAttribute('data-target', '#arena-game');
+    document.body.appendChild(kit);
+  })();
+</script>
+</body>
+</html>

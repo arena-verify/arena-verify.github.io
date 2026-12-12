@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-C+uzU8Qq/TqtGWQKx6riyP/JTJihMLSecunmdyYeUUo=' 'sha256-CCkgkMiQkYSiTw1BKH4mlXXT+fWmXKSJTVdD9glvlGY=' 'sha256-HZncZBh+HDnPK8gMqv42AGorKl/yS/FQXJNW6Di2M/I=' 'sha256-I3YIUo9XfXYrXQYz93d22+hyIg+pTm8wQx1nozFlszo=' 'sha256-Jumpx/HAU5mpzaJqp//ds40QvVa5KzFrPDRnfWZ04U8=' 'sha256-Zy2dGbzmJdj6/GtV6anjDkN8nMlPqpy0lyVcykLwnJk=' 'sha256-bueNyzoXKLdJEw9wXweNyLHi7Gv9l+89VxzPKO5ashE=' 'sha256-cmWNFkRqS9HE6N1Drz4dHHwtz1cBcTdiNniwCFx11M4=' 'sha256-uYmCtcDgtVTsl737fD9/3/nj2rnWeEI2P6Knb0f2x14='; style-src 'self' 'sha256-617Fmj+UyFdi/oQ1Bxlh4gHhm8t9MWp77+6CTn4KIFg=' 'sha256-FmyVQTECN1f+We5JkgKDSfgC66j9+B1rnVQ6gbMBb4A=' 'sha256-PhciDwvYU6+ltAwFh5P86ffxhnZKTxAb/462+fu8Zjc=' 'sha256-UimbU7h2vMZ2QIBJLUSRWUFQ+QUb1UwgKyBFXXmByno=' 'sha256-cMYz6XRkXwW6+JSfIei6/g+LgrqgE+CxTlsz7cCFJL0=' 'sha256-ggqUTwm3qquQwgUevrgIl6nqNeGIdS4ZPiXK2udeqMY=' 'sha256-iHHVerXOx1VLcUtzHmAAIOs2R8/7CLi8sa0OR0n6NbE=' 'sha256-izPhtZlO0Xoyqkrbn9BTl6tYL47nA/FfONEfC+CpzDQ=' 'sha256-m0XN/5Y7WvibZ1UpFHNQ9ALTkXEY7NnGzpOM1leQGkA=' 'sha256-pply/xBCGTiqWRyMzCXQF/tQhLHa1TdngjABCdo0bXs='; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https: wss: data: blob:; worker-src 'self'; manifest-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My node is offline</title>
+<meta name="description" content="Take your own Bitcoin Arena node out of the network while it is offline, with its emergency code, so it keeps its bond.">
+<!-- MY NODE IS OFFLINE ON THE ARENA SITE (spec §23A.5a, protocol 17): the same as /Dashboard/emergency on every node. The owner types the
+     emergency code written down at install; this page makes the emergency key from it (the code never leaves the browser), asks the
+     network's seats (found from bootstrap hints, kanban #3968) which node's bond advert names that key, signs the leave request at a seat's tip and posts it to every
+     seat.
+     THE PAGE IS REACT'S (kanban #564, 2026-10-21: "Delete the old html code of those components you have ported, no fall backs"):
+     the steps drawn by ./react.js (the node's own emergency page's bundle, packages/arena-web/src/emergency) - the key and the signature
+     still made in this browser, by this page's client, which the page hands in with every seat. -->
+<style>
+  :root { --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #e6edf3; --muted: #8b949e; --ok: #3fb950; --bad: #f85149; --accent: #f7931a; color-scheme: dark; }
+  @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --bg: #f6f8fa; --panel: #ffffff; --line: #d0d7de; --text: #1f2328; --muted: #57606a; color-scheme: light; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 0 0 14px; }
+  label { display: block; color: var(--muted); margin: 0 0 6px; }
+  input { width: 100%; font: 16px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .04em; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  button { margin-top: 12px; background: var(--accent); color: #1a1000; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 15px; font-weight: 700; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; padding: 5px 0; border-top: 1px solid var(--line); } .row:first-of-type { border-top: 0; }
+  .row b { overflow-wrap: anywhere; text-align: right; }
+  .warn { border-left: 3px solid var(--accent); padding: 8px 12px; background: rgba(247,147,26,.08); border-radius: 0 8px 8px 0; margin: 10px 0 0; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  a { color: var(--accent); }
+  .emergency h1 { font-size: 24px; font-weight: 750; margin: 6px 0 4px; } .emergency .sub { color: var(--muted); margin: 0 0 14px; }
+  .emergency .card { border-radius: 16px; padding: 18px 20px; } .emergency .card h3 { margin: 0 0 8px; font-size: 16px; }
+  .steps { display: flex; gap: 6px; margin: 0 0 14px; flex-wrap: wrap; } .steps span { font-size: 12px; font-weight: 700; letter-spacing: .04em; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .steps span.now { border-color: var(--accent); color: var(--accent); } .steps span.done { border-color: var(--ok); color: var(--ok); }
+  .emergency label { margin: 0 0 6px; } .emergency input { font-size: 17px; padding: 13px 14px; border-radius: 12px; } .emergency .hint { color: var(--muted); font-size: 13px; margin: 6px 0 10px; }
+  .emergency button { width: 100%; margin: 6px 0 0; } .emergency button:not(.primary) { background: var(--panel); color: var(--text); border: 1px solid var(--line); }
+  .actions { display: grid; grid-template-columns: 1fr 2fr; gap: 8px; } .actions button { margin: 0; } .emergency button.danger { background: var(--bad); color: #fff; }
+  .emergency .err { color: var(--bad); margin: 8px 0 0; } .emergency .err:empty { display: none; }
+  .kv .row { padding: 8px 0; } .kv .row span { color: var(--muted); }
+  .outcomes { display: flex; flex-direction: column; gap: 8px; } .outcome { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; }
+  .outcome span { color: var(--muted); font-size: 13px; grid-column: 1 / -1; } .outcome b { font-weight: 600; } .outcome i { font-style: normal; font-weight: 700; font-size: 13px; white-space: nowrap; }
+  .outcome i.ok { color: var(--ok); } .outcome i.bad { color: var(--bad); } .done { text-align: center; } .done .big { font-size: 44px; line-height: 1; }
+  /* kanban #3996: a strict page has no style attribute (no 'unsafe-hashes') */
+  #app { max-width: 760px; margin: 0 auto; padding: 20px 16px 40px; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="../arena-curve.js"></script>
+<script src="../arena-client.js"></script>
+<script type="module">
+import './react.js';
+(() => {
+  const C = window.ARENACLIENT, K = window.ARENA_CURVE;
+  const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  const bytes = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
+  const base = (u) => String(u).replace(/^ws(s?):/, 'http$1:').replace(/\/+$/, '');
+  let seats = [];
+  // THE SEATS FROM BOOTSTRAP HINTS, NOT daily.json (kanban #3968, spec §25A.3): the nodes this browser kept, a reached node's /bootstrap
+  // (a 1.9 seat's /roles), the hints compiled into the bundle - every node they name; a request is checked by each seat itself
+  const kept = () => { const out = []; for (const k of ['arena.nodes.lobby', 'arena.nodes.testnet']) { try { const l = JSON.parse(localStorage.getItem(k) || '[]'); if (Array.isArray(l)) out.push(...l); } catch { /* none */ } } return out; };
+  const seatsP = C.gatherHints({ kept: kept(), compiled: C.BOOTSTRAP_HINTS || [], fetcher: (u, o) => fetch(u, o), localOk: !!(C.localHostName && C.localHostName(location.hostname)) })
+    .then((got) => { seats = [...new Set(got.nodes.slice(0, 32).map(base))]; }).catch(() => { seats = []; });
+  // every seat at once; the first that answers is taken. A seat before protocol 17 has no such door (404): said as such
+  let older = 0;
+  const ask = (path) => new Promise((done) => {
+    let left = seats.length; older = 0;
+    const one = () => { if (--left === 0) done(null); };
+    for (const s of seats) fetch(s + path, { signal: AbortSignal.timeout(8000) })
+      .then(async (r) => { if (r.ok) done({ seat: s, body: await r.json() }); else { if (r.status === 404) older++; one(); } }, one);
+  });
+  // THE STEPS: this page's client and every seat handed in
+  const client = { parseEmergencyCode: C.parseEmergencyCode, emergencySecret: C.emergencySecret, pubkeyOf: K.pointX, toHex: hex, fromHex: bytes,
+    signEmergencyDeparture: C.signEmergencyDeparture, sign: K.signSchnorr, encodeEmergencyDeparture: C.encodeEmergencyDeparture };
+  window.ArenaEmergency.mount(document.getElementById('app'), { client, unreachable: '', dashboardHref: '../', backLabel: '← Bitcoin Arena',
+    get: async (path) => {
+      await seatsP;
+      if (!seats.length) throw new Error('No node of the network answered. Try again in a moment.');
+      const got = await ask(path);
+      if (!got) throw new Error(older ? `The network's seats do not run protocol 17 yet (${older} of ${seats.length} have no emergency door), so no leave request can be posted.` : 'No seat answered. Try again in a moment.');
+      return got.body;
+    },
+    post: async (path, body) => {
+      const sent = await Promise.all(seats.map(async (s) => { try { const r = await fetch(s + path, { method: 'POST', body, signal: AbortSignal.timeout(15000) }); return { ok: r.ok, why: r.ok ? '' : (await r.text()).trim(), j: r.ok ? await r.json().catch(() => null) : null }; } catch (e) { return { ok: false, why: e.message }; } }));
+      const took = sent.filter((x) => x.ok);
+      if (!took.length) throw new Error(sent.map((x) => x.why).filter(Boolean)[0] || 'no seat took the request');
+      return { postedAt: (took[0].j || {}).postedAt, took: took.length, asked: seats.length };
+    } });
+})();
+</script>
+</body>
+</html>
