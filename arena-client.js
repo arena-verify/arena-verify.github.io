@@ -17576,7 +17576,13 @@ async function agreedChain(providers, { least = 2, timeoutMs = 10000, ask, ancho
 const HEADER_SOURCES_ASKED = 4;
 // one source per seat: the origin and the first path segment (join.js sourceKey) - the seats behind one public host differ by path
 const headerSourceKey = (u) => { try { const x = new URL(u); const head = x.pathname.split('/').filter(Boolean)[0] || ''; return head ? `${x.origin}/${head}` : x.origin; } catch { return null; } };
-function headerSources(urls, { n = HEADER_SOURCES_ASKED, random = Math.random } = {}) {
+/** kanban #4708: tunnel services whose names change at every restart - never a stable header source. */
+const QUICK_TUNNEL = /(^|\.)(trycloudflare\.com|ngrok-free\.(app|dev)|ngrok\.(io|app|dev)|pinggy\.(net|link|online)|lhr\.life|loca\.lt|serveo\.net|localhost\.run)$/;
+const originKey = (u) => { try { return new URL(String(u).replace(/^wss?:/i, 'https:')).origin.toLowerCase(); } catch { return ''; } };
+let preferredSources = new Set();
+/** kanban #4708: the addresses a page verified a node key at - asked first for headers. Replaces the earlier list. */
+function preferHeaderSources(list) { preferredSources = new Set((list || []).map((x) => originKey(typeof x === 'string' ? x : x && x.endpoint)).filter(Boolean)); return preferredSources.size; }
+function headerSources(urls, { n = HEADER_SOURCES_ASKED, random = Math.random, prefer = preferredSources } = {}) {
   const bySource = new Map();
   for (const u of urls || []) { const k = headerSourceKey(u); if (k && !bySource.has(k)) bySource.set(k, u); }
   const all = [...bySource.values()];
@@ -17586,11 +17592,17 @@ function headerSources(urls, { n = HEADER_SOURCES_ASKED, random = Math.random } 
   // ... and (live again 06:0xZ: "not asked: a private address" for three of four) a private or local address (10/8, 172.16/12, 192.168/16,
   // 127/8, ::1, localhost, a tailnet *.ts.net name) only after the public ones: a public page cannot ask them, a local page still can
   const host = (u) => { try { return new URL(String(u).replace(/^wss?:/i, 'https:')).hostname.toLowerCase(); } catch { return ''; } };
-  const quick = (u) => /(^|\.)trycloudflare\.com$/.test(host(u));
+  const quick = (u) => QUICK_TUNNEL.test(host(u));
   const privateish = (u) => { const h = host(u).replace(/^\[|\]$/g, ''); return !h || h === 'localhost' || h === '::1' || /(^|\.)ts\.net$/.test(h)
     || /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h); };
-  const rank = (u) => (privateish(u) ? 2 : quick(u) ? 1 : 0);
-  const ordered = [0, 1, 2].flatMap((r) => all.filter((u) => rank(u) === r));
+  // kanban #4708 (owner's playtest 2026-12-12 ~09:53 local, measured after: "only 0 of 4 providers gave a chain; the other 41 seat(s): only 1 of
+  // 41") - the four drawn were dead tunnels at public names (ngrok, pinggy, lhr.life), and the seats came only in the rest, all at once, each
+  // aborted at 10 s. Quick tunnels of every kind and private/tailnet names are left out whenever two other sources are there (a devnet of
+  // local nodes keeps them), and the addresses this page verified a node key at (preferHeaderSources: the login page's list, the node the page
+  // runs on) come first.
+  const rank = (u) => (prefer.has(originKey(u)) ? 0 : privateish(u) ? 3 : quick(u) ? 2 : 1);
+  const usable = all.filter((u) => rank(u) < 2);
+  const ordered = usable.length >= 2 ? [0, 1].flatMap((r) => usable.filter((u) => rank(u) === r)) : [0, 1, 2, 3].flatMap((r) => all.filter((u) => rank(u) === r));
   return ordered.slice(0, Math.max(2, n));
 }
 
@@ -20825,14 +20837,16 @@ const advertKeys = (roots) => {
  * key is that URL's alone (kanban #3730). Without keys or verify every host is one seat.
  */
 // `bound` (kanban #3800): a round of 34+ (bindsIdentity) - a URL proves a key only with a proof bound to its host.
-async function seatsOf(nodes, { keys = [], verify = null, fetcher = fetch, ms = 8000, advertised, bound = false } = {}) {
+// `ask` (kanban #4542): ask every URL for its proof even where no host has several URLs (a door that discounts unproven seats asks so the
+// round's real seats can prove themselves).
+async function seatsOf(nodes, { keys = [], verify = null, fetcher = fetch, ms = 8000, advertised, bound = false, ask = false } = {}) {
   const want = new Set((keys || []).map(seatKeyHex).filter(Boolean));
   const sources = distinctSources(nodes);
   const order = new Map(sources.map((u, i) => [u, i]));
   const byHost = new Map();
   for (const u of sources) { const h = hostOf(u); if (!byHost.has(h)) byHost.set(h, []); byHost.get(h).push(u); }
   // proofs are asked only where some host has several URLs - and then of every URL (kanban #3730)
-  const asking = want.size > 0 && typeof verify === 'function' && [...byHost.values()].some((us) => us.length > 1);
+  const asking = want.size > 0 && typeof verify === 'function' && (ask || [...byHost.values()].some((us) => us.length > 1));
   const seats = [];
   if (!asking) {
     for (const [host, urls] of byHost) seats.push({ id: `host:${host}`, urls, key: null });
@@ -21062,6 +21076,8 @@ async function chainFor(contract, nodes, { fetcher, least, nowMs, anchorAt, expl
   chainReads.set(key, read);
   try { return await read; } finally { if (chainReads.get(key) === read) chainReads.delete(key); }
 }
+/** kanban #4708: how many more turns of header sources readChain asks after the first four failed. */
+const HEADER_TURNS = 4;
 const chainReads = new Map();     // network:explorer -> the chain read under way
 async function readChain(contract, nodes, { fetcher, least, anchorAt, explorer, key, nowMs }) {
   const anchor = anchorAt ? anchorAt.hash : chainAnchorsFor(contract.networkId);
@@ -21072,13 +21088,17 @@ async function readChain(contract, nodes, { fetcher, least, anchorAt, explorer, 
   // AND THE OTHER SEATS WHEN TOO FEW OF THOSE ANSWERED (playtest 2026-10-24 21:08Z: "no agreed headers: only 1 of 4 providers gave a
   // chain" - two of the four picked were second-host seats answering /headers in 4-15 s right after a restart, while 12 others answered in
   // 0.2 s): every seat not asked yet is asked, the same two needed to agree
+  // IN TURNS OF FOUR, NOT ALL AT ONCE (kanban #4708, live 2026-12-12: "the other 41 seat(s): only 1 of 41" - 41 reads of ~1 MB each started
+  // together through one browser, and every one was aborted at its 10 s): the next few, then the next, until two agree or HEADER_TURNS are used
   if (!chain.ok) {
     const askedKeys = new Set(picked.map(originOf));
     const rest = headerSources(nodes, { n: 64 }).filter((u) => !askedKeys.has(originOf(u)));
-    if (rest.length) {
-      const more = rest.map((u) => httpProvider(baseOf(u) + '/headers', { tag: originOf(u), fetcher }));
+    const turn = Math.max(2, picked.length || 4);
+    for (let i = 0, k = 0; !chain.ok && i < rest.length && k < HEADER_TURNS; i += turn, k++) {
+      const some = rest.slice(i, i + turn);
+      const more = some.map((u) => httpProvider(baseOf(u) + '/headers', { tag: originOf(u), fetcher }));
       const again = await agreedChain(more, { least: Math.min(least, more.length), anchor });
-      chain = again.ok ? again : { ...chain, why: `${chain.why}; the other ${rest.length} seat(s): ${again.why}` };
+      chain = again.ok ? again : { ...chain, why: `${chain.why}; seats ${i + 1}-${i + some.length} of the other ${rest.length}: ${again.why}` };
     }
   }
   if (!chain.ok) return { ok: false, why: `no agreed headers: ${chain.why}` };
@@ -31911,6 +31931,23 @@ const distinctSeats = (nodes) => {
   for (const n of nodes || []) { const k = sourceKey(String(n)) || String(n).replace(/\/+$/, ''); if (!seen.has(k)) { seen.add(k); out.push(n); } }
   return out;
 };
+// WHAT A NODE LIST'S UNPROVEN NAMES ARE WORTH (kanban #4542, audit wf20 d0-page-settle-1, the #3593/#4351 gap on GET /lock-settlement): seatsOf
+// asks for proofs only where a host has several URLs, so one box under three DNS NAMES (liar1/2/3.test: wildcard DNS) was three host: seats,
+// none proving a key of the round, and their unsigned ACCEPTED settlement that left the winner out outvoted the round's two seats - the payout
+// read "none", final. The round names its n node keys (`keys`): at most n of the seats are the round's, so where more seats answer the list
+// than that, the unproven seats beyond n are counted out of every group (#3593's addressesForShare, seat side): a group's seats are its seats
+// that proved a key of the round, and its unproven ones less those beyond n. A seat proving a key counts as before; without keys, as before.
+// Where the list names more hosts than the round has keys, every URL is asked for its proof (seatsOf `ask`), so the round's own seats prove
+// themselves and keep their full vote; a list of at most n hosts is asked as before.
+const roundKeyCount = (keys) => new Set((Array.isArray(keys) ? keys : []).map((k) => { try { return (typeof k === 'string' ? k : toHex(k)).toLowerCase(); } catch { return ''; } }).filter(Boolean)).size;
+const askProofs = (nodes, keys) => { const n = roundKeyCount(keys); return n > 0 && new Set(distinctSeats(nodes).map(hostOf)).size > n; };
+const seatWeigher = (seats, keys) => {
+  const n = roundKeyCount(keys);
+  const proven = seats.filter((s) => s.key).length, unproven = seats.length - proven;
+  const beyond = n ? Math.max(0, unproven - Math.max(0, n - proven)) : 0;
+  // `isProven(a)`: the answer came from a seat that proved a key of the round
+  return (g, isProven) => { const p = g.filter(isProven).length; return p + Math.max(0, g.length - p - beyond); };
+};
 // ONE VOTE PER SEAT, NOT PER URL (kanban #3574, audit client-a7-1-1, the gap in #3350): http://liar.test/a, /b and /c of one box were still
 // three seats (distinctSeats keeps path-distinct URLs, as the live seats differ by path) and their unsigned ACCEPTED settlement outvoted the
 // round's two. Now the URLs of one host are one seat unless each proves a distinct node key of the round (`keys`: round.nodes; `verify`: the
@@ -31920,7 +31957,7 @@ const distinctSeats = (nodes) => {
 // key proven elsewhere is a relay, not that seat.
 // `bound` (kanban #3800): the round is of protocol 34+ - a URL proves a key only with a proof bound to its host (seatProofs sets it).
 async function settlementOf({ roundId, nodes, fetcher = fetch, needed = 1, payee = null, keys = [], verify = null, advertised, bound = false } = {}) {
-  const seats = await seatsOf(nodes, { keys, verify, fetcher, advertised, bound });
+  const seats = await seatsOf(nodes, { keys, verify, fetcher, advertised, bound, ask: askProofs(nodes, keys) });   // kanban #4542
   // EVERY SIGNER NODE AT ONCE (kanban #593)
   const asked = seats.flatMap((seat) => seat.urls.map((node) => ({ seat, node })));
   const answers = await Promise.all(asked.map(async ({ node }) => {
@@ -31946,10 +31983,10 @@ async function settlementOf({ roundId, nodes, fetcher = fetch, needed = 1, payee
   // (kanban #3574) one answer per seat: the one its URLs agree on, none when they disagree
   const bySeat = new Map(seats.map((seat) => [seat, []]));
   asked.forEach((q, i) => bySeat.get(q.seat).push(answers[i]));
-  const accepted = [];
+  const accepted = [], provenAnswers = new Set();
   for (const [seat, said] of bySeat) {
     const v = seatVoice(said, (a) => (a.ok ? a.key : null));
-    if (v) accepted.push({ ...v, urls: said.filter((a) => a.ok).map((a) => a.from) });
+    if (v) { const x = { ...v, urls: said.filter((a) => a.ok).map((a) => a.from) }; accepted.push(x); if (seat.key) provenAnswers.add(x); }   // kanban #4542
     else if (said.some((a) => a.ok)) answers.push({ said: `${seat.urls[0]}: its URLs disagree on the settlement - no vote` });
   }
   // the same settlement: its txid and its payouts in their order (an output's index is its place in the list)
@@ -31961,7 +31998,9 @@ async function settlementOf({ roundId, nodes, fetcher = fetch, needed = 1, payee
   const urls = distinctSeats(nodes).length;
   const need = Math.max(1, seats.length < urls ? Math.min(Number(needed) || 1, seats.length) : Number(needed) || 1);
   const pays = (a) => !!payee && a.moved.payouts.some((p) => isQualifierTo(p, payee));
-  const agreed = ranked.find((g) => g.length >= need) || null;
+  // (kanban #4542) the unproven seats beyond the round's n node keys count for nothing
+  const weigh = seatWeigher(seats, keys);
+  const agreed = ranked.find((g) => weigh(g, (a) => provenAnswers.has(a)) >= need) || null;
   // `seats`: the seats that answered this settlement (kanban #1355): the round's own, whose word a stake's "none" may rest on
   const seatsOfGroup = (g) => g.flatMap((a) => a.urls.map((u) => String(u).replace(/\/+$/, '')));
   if (agreed) return { ...agreed[0], agreeing: agreed.length, needed: need, seats: seatsOfGroup(agreed) };
@@ -32084,7 +32123,7 @@ const noteKeyOf = (prefix, roundId, mineHex, order, extra = '') => `${prefix}${t
  * spend, and nothing at its outpoint is no proof of a spend); a federation no group settles is `pending`.
  */
 async function federationSettlementsOf({ roundId, nodes, fetcher = fetch, needed = 1, payee = null, keys = [], verify = null, advertised, bound = false } = {}) {
-  const seats = await seatsOf(nodes, { keys, verify, fetcher, advertised, bound });
+  const seats = await seatsOf(nodes, { keys, verify, fetcher, advertised, bound, ask: askProofs(nodes, keys) });   // kanban #4542
   const asked = seats.flatMap((seat) => seat.urls.map((node) => ({ seat, node })));
   const answers = await Promise.all(asked.map(async ({ node }) => {
     try {
@@ -32109,8 +32148,8 @@ async function federationSettlementsOf({ roundId, nodes, fetcher = fetch, needed
   // (kanban #3574) one answer per seat: the one its URLs agree on, none when they disagree
   const bySeat = new Map(seats.map((seat) => [seat, []]));
   asked.forEach((q, i) => bySeat.get(q.seat).push(answers[i]));
-  const voices = [];
-  for (const said of bySeat.values()) { const v = seatVoice(said, (a) => (a.ok ? a.key : null)); if (v) voices.push(v); }
+  const voices = [], provenVoices = new Set();   // kanban #4542: the voices of seats that proved a key of the round
+  for (const [seat, said] of bySeat) { const v = seatVoice(said, (a) => (a.ok ? a.key : null)); if (v) { voices.push(v); if (seat.key) provenVoices.add(v); } }
   const said = answers.filter((a) => !a.ok).map((a) => a.said);
   if (!voices.length) return { ok: false, why: `no seat holds every federation's settlement of this round accepted yet (${said.join('; ')})` };
   const urls = distinctSeats(nodes).length;
@@ -32119,17 +32158,18 @@ async function federationSettlementsOf({ roundId, nodes, fetcher = fetch, needed
   const byFed = new Map();
   for (const v of voices) for (const f of v.federations) {
     if (!byFed.has(f.federation)) byFed.set(f.federation, new Map());
-    const g = byFed.get(f.federation); if (!g.has(f.key)) g.set(f.key, []); g.get(f.key).push({ ...f, from: v.from });
+    const g = byFed.get(f.federation); if (!g.has(f.key)) g.set(f.key, []); g.get(f.key).push({ ...f, from: v.from, proven: provenVoices.has(v) });
   }
   const pays = (f) => !!payee && f.moved.payouts.some((p) => isQualifierTo(p, payee));
+  const weigh = seatWeigher(seats, keys);   // kanban #4542
   const federations = [], pending = [];
   for (const [fid, groups] of byFed) {
     const ranked = [...groups.values()].sort((x, y) => y.length - x.length);
-    const agreed = ranked.find((g) => g.length >= need);
+    const agreed = ranked.find((g) => weigh(g, (x) => x.proven) >= need);   // kanban #4542
     const paying = agreed ? null : ranked.find((g) => g.some(pays));
     const g = agreed || paying;
     if (!g) { pending.push({ federation: fid, why: `only ${ranked[0].length} of the ${need} seats needed agree on this federation's settlement yet` }); continue; }
-    const { key, ...f } = g[0];
+    const { key, proven, ...f } = g[0];
     federations.push({ ...f, agreeing: g.length, needed: need, ...(agreed ? {} : { short: true }) });
   }
   return { ok: true, federations, pending, needed: need, from: voices[0].from };
@@ -42842,7 +42882,19 @@ class Client {
     // one batch and then dropped the socket had this resume read that as a rewind and end the honest run (the peer kept 120 of 180 ticks).
     // A served chain that is a prefix of `published` and holds at least what that seat took is kept as it is: nothing rewinds, the chain
     // goes on from `published`, and #homeCatchUp feeds the seat the rest. A fork, or less than the seat itself took, is still its fault.
+    // A CUT OR FORKED CHAIN FROM A HOME SEAT THAT TOOK `published` IS THAT SEAT'S FAULT ALONE TOO (kanban #4590, audit wf20-c0-page-play-1, high):
+    // a home seat that acked every batch, then cut its store back to a prefix of the player's batches and dropped the socket, had this resume
+    // end the honest run (#2410's endRun) at a tick the seat chose - the peers kept only what came before the drop. The #4202 ruling now covers
+    // it: the seat is named on `homeFault`, it is counted as holding only the common prefix, nothing rewinds or is signed again, and
+    // #homeCatchUp and the peers' feeds carry the run on from `published`.
     const carried = this.#notBehindPublished(t);
+    if (carried === 'homeFault') {
+      const { adopted, receipts, headWithheld } = await this.carriedHead({ roundId, entryId });
+      if (adopted) this.head = adopted;
+      const kept = headWithheld ? this.head : adopted;
+      return { ticks: ok.ticks, batches: t.batches.length, nextTick: this.nextTick, batchHead: this.batchHead, head: this.head, receipts,
+        homeFault: this.homeFault, live: kept !== null, witnessed: kept ? this.witnessed(kept) : 0, transcript: t };
+    }
     let homeCount = null;
     if (!carried) {
       const longer = await this.#notBehindPeers(t, entry, roundId, entryId);
@@ -42971,7 +43023,9 @@ class Client {
   }
 
   /** The served chain carries every batch this client published, in order (kanban #2410); a shorter or forked one is the seat's fault -
-   *  except one short of only the batches the peers carried without it (kanban #3343): answers true then, false when it carries them all. */
+   *  except one short of only the batches the peers carried without it (kanban #3343): answers true then, false when it carries them all.
+   *  The seat's fault no longer ends the run (kanban #4590, the #4202 ruling): it is named on `homeFault`, `homeHolds` drops to the common
+   *  prefix, and 'homeFault' is answered - nothing rewinds and nothing is signed again. */
   #notBehindPublished(t) {
     for (let i = 0; i < this.published.length; i++) {
       const mine = splitSignedBatch(this.published[i].bytes).id;
@@ -42979,9 +43033,12 @@ class Client {
       if (served && toHex(batchId(served)) === toHex(mine)) continue;
       // short of only the batches the peers carried without it (kanban #3343): answered true, nothing rewinds
       if (!served && i === t.batches.length && i >= this.homeHolds) return true;
-      this.#servedBehind(t, `the node at ${this.base} serves ${t.batches.length} batches for this entry, `
+      const why = `the node at ${this.base} serves ${t.batches.length} batches for this entry, `
         + (served ? `and its batch ${i} is not the one this client published there` : `shorter than the ${this.published.length} this client already published`)
-        + ' - this client does not rewind and sign again on an older head, and that node is not trusted with this run');
+        + ' - this client does not rewind and sign again on an older head, and that node is not trusted with this run';
+      this.homeFault = { base: this.base, firstTick: served ? served.firstTick : null, batch: i, why };
+      this.homeHolds = Math.min(this.homeHolds, i);   // kanban #4590: the batches before `i` are the seat's; #homeCatchUp feeds it the rest
+      return 'homeFault';
     }
     return false;
   }
