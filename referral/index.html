@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-C+uzU8Qq/TqtGWQKx6riyP/JTJihMLSecunmdyYeUUo=' 'sha256-CCkgkMiQkYSiTw1BKH4mlXXT+fWmXKSJTVdD9glvlGY=' 'sha256-HZncZBh+HDnPK8gMqv42AGorKl/yS/FQXJNW6Di2M/I=' 'sha256-I3YIUo9XfXYrXQYz93d22+hyIg+pTm8wQx1nozFlszo=' 'sha256-Jumpx/HAU5mpzaJqp//ds40QvVa5KzFrPDRnfWZ04U8=' 'sha256-Zy2dGbzmJdj6/GtV6anjDkN8nMlPqpy0lyVcykLwnJk=' 'sha256-bueNyzoXKLdJEw9wXweNyLHi7Gv9l+89VxzPKO5ashE=' 'sha256-cmWNFkRqS9HE6N1Drz4dHHwtz1cBcTdiNniwCFx11M4=' 'sha256-uYmCtcDgtVTsl737fD9/3/nj2rnWeEI2P6Knb0f2x14='; style-src 'self' 'sha256-617Fmj+UyFdi/oQ1Bxlh4gHhm8t9MWp77+6CTn4KIFg=' 'sha256-FmyVQTECN1f+We5JkgKDSfgC66j9+B1rnVQ6gbMBb4A=' 'sha256-PhciDwvYU6+ltAwFh5P86ffxhnZKTxAb/462+fu8Zjc=' 'sha256-UimbU7h2vMZ2QIBJLUSRWUFQ+QUb1UwgKyBFXXmByno=' 'sha256-cMYz6XRkXwW6+JSfIei6/g+LgrqgE+CxTlsz7cCFJL0=' 'sha256-ggqUTwm3qquQwgUevrgIl6nqNeGIdS4ZPiXK2udeqMY=' 'sha256-iHHVerXOx1VLcUtzHmAAIOs2R8/7CLi8sa0OR0n6NbE=' 'sha256-izPhtZlO0Xoyqkrbn9BTl6tYL47nA/FfONEfC+CpzDQ=' 'sha256-m0XN/5Y7WvibZ1UpFHNQ9ALTkXEY7NnGzpOM1leQGkA=' 'sha256-pply/xBCGTiqWRyMzCXQF/tQhLHa1TdngjABCdo0bXs='; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https: wss: data: blob:; worker-src 'self'; manifest-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Referral Program · Bitcoin Arena</title>
+<meta name="description" content="Bring players to Bitcoin Arena from your site and earn 10% of the nodes' fee on every game they play.">
+<link rel="icon" href="/favicon.ico">
+<!-- THE REFERRAL PROGRAM, HOW IT WORKS (kanban #675, 2026-10-25: "Also include it in docs and a how to page on the Testnet page called Referral
+     Program"): what a program earns, how to set one up on a node, how to link or host a game, where to see and withdraw the earnings. -->
+<style>
+  :root { --bg: #07090d; --panel: #0e131b; --line: #1d2633; --text: #e8edf3; --soft: #c3ccd6; --dim: #8d99a8; --btc: #f7931a; --gold: #ffd166; --bull: #2fd38a; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: radial-gradient(80% 50% at 50% 0%, rgba(247,147,26,.12), transparent 60%), var(--bg); color: var(--text); font: 400 16px/1.6 Inter, system-ui, -apple-system, sans-serif; }
+  a { color: var(--btc); }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 0 16px; }
+  /* THE ARENA'S HEADER AND FOOTER (kanban #694, #697 "referral pages is missing a option to return to the games", #699): /site-chrome.js -
+     the logo, "← Arena" back to the games and the menu, the build line and Donate */
+  h1 { font: 700 clamp(30px, 5vw, 42px)/1.15 system-ui; margin: 34px 0 8px; letter-spacing: -0.02em; }
+  .lead { color: var(--soft); font-size: 18px; margin: 0 0 24px; }
+  h2 { font: 700 20px system-ui; margin: 34px 0 10px; }
+  .figure { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin: 20px 0; }
+  .figure div { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  .figure b { display: block; font: 700 26px system-ui; color: var(--btc); } .figure span { color: var(--dim); font-size: 14px; }
+  ol.steps { counter-reset: s; list-style: none; padding: 0; margin: 0; }
+  ol.steps li { counter-increment: s; position: relative; padding: 14px 16px 14px 56px; margin: 10px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
+  ol.steps li::before { content: counter(s); position: absolute; left: 16px; top: 14px; width: 28px; height: 28px; border-radius: 50%; background: rgba(247,147,26,.16); color: var(--btc); display: grid; place-items: center; font-weight: 700; }
+  code { font: 13px "JetBrains Mono", ui-monospace, monospace; background: #0b1017; border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; overflow-wrap: anywhere; }
+  pre { background: #0b1017; border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow-x: auto; font: 13px/1.5 "JetBrains Mono", ui-monospace, monospace; }
+  .muted { color: var(--dim); }
+  main { padding-bottom: 30px; }
+</style>
+</head>
+<body>
+<script src="/site-chrome.js"></script>
+<main class="wrap">
+  <h1>Referral Program</h1>
+  <p class="lead">Bring players to Bitcoin Arena, from your site or just with a link you share. Every game they play pays you 10% of the nodes' fee. Your players pay nothing extra.</p>
+
+  <div class="figure">
+    <div><b>10%</b><span>of the nodes' fee on every stake your players place</span></div>
+    <div><b>Same price</b><span>for your players: your 10% comes out of the nodes' part, not their stake</span></div>
+    <div><b>Lightning</b><span>to withdraw what you earned, whenever you like</span></div>
+  </div>
+
+  <h2>An example</h2>
+  <p>A player you brought stakes 10,000 sat. The nodes' fee on it is 400 sat today (4%). Your program gets 40 sat of that, the nodes keep 360. The player's stake and fee are the same as without you.</p>
+  <p>Bitcoin Arena's own site takes no share: a game played on bitcoinarena.io without a referral link names no website, and the nodes keep the whole fee.</p>
+
+  <h2>Two ways to take part</h2>
+  <p><b>As a player</b>, with nothing to set up: your wallet on Bitcoin Arena already has its own referral link. <b>With a node</b>, you can run as many programs as you like, each with its own name, for example one per site or campaign. Both are paid the same 10%.</p>
+
+  <h2>As a player: your own link</h2>
+  <ol class="steps">
+    <li><b>Open Settings on <a href="/">Bitcoin Arena</a>.</b> The Referral link card shows your link: <code>https://testnet.bitcoinarena.io/?ref=&lt;your key&gt;</code>. Press Copy.</li>
+    <li><b>Share it.</b> With friends, in a chat, on social media. Whoever comes through it plays under your link for 30 days.</li>
+    <li><b>Your share lands in your wallet.</b> It is paid in the game's federation after each round settles, and your page collects it into your wallet the same way it collects zaps. Each payout is a "Referral" line in your wallet history, and the card shows what you earned so far. Withdraw it like the rest of your balance.</li>
+  </ol>
+  <p class="muted">The link belongs to your wallet: your 24 words bring it back in any browser. Your own link does not pay you for your own games. When you press Copy, your player name is given as the program's name, so Metrics and Health show your name, not your key.</p>
+
+  <h2>With a node: programs for your site</h2>
+  <ol class="steps">
+    <li><b>Run a node.</b> Your program lives on your own node: it holds the program's key and collects what it earns. <a href="https://docs.bitcoinarena.io/">How to install a node</a>.</li>
+    <li><b>Open your node's owner area and go to Referrer.</b> Give your program a name, for example the name of your site. You can have as many programs as you like, one per site or campaign. Each earns on its own.</li>
+    <li><b>Put your link on your site.</b> The Referrer section shows it: <code>https://testnet.bitcoinarena.io/?ref=&lt;your program's key&gt;</code>. A visitor who comes through it plays under your program for 30 days.</li>
+    <!-- THE EMBED KIT (kanban #678): /arena-embed.js. THE WALLET STAYS ON THE ARENA'S ORIGIN (kanban #3531, feedback #392): the kit frames the
+         Arena page, so no script of the host's page can read the player's seed -->
+    <li><b>Or host a game on your site.</b> Copy the embed from the same section. The game shows in the box you give it on your page: lobby, wallet, deposit, withdraw and play, with your program's key on every round.
+      <pre>&lt;div id="arena-game" style="height:720px"&gt;&lt;/div&gt;
+&lt;script src="https://testnet.bitcoinarena.io/arena-embed.js" data-game="rock-paper-scissors"
+        data-ref="&lt;your key&gt;" data-target="#arena-game"&gt;&lt;/script&gt;</pre>
+      The player's wallet stays with Bitcoin Arena: the kit runs the game in a frame from testnet.bitcoinarena.io, so the wallet's seed, its 24 words, a restore and a backup never touch your page or your site's storage, and no script on your page can read them. Your page hears only that the game is ready and the player's balance in sat (<code>window.ARENA_EMBED.on('ready' | 'balance', fn)</code>). A site that sends a Content Security Policy has to allow testnet.bitcoinarena.io as a frame source (<code>frame-src</code>).
+      See it working on the <a href="/referral-demo/">demo page</a>.</li>
+    <li><b>Withdraw over Lightning.</b> What your program earns is paid to its key in the game's federation, after each round settles. Your node collects it. In Referrer, press Withdraw and paste a Lightning invoice or a Lightning address.</li>
+  </ol>
+
+  <h2>Where you see it</h2>
+  <p>As a player: the Referral link card in Settings, and your wallet history. With a node: your node's Referrer section shows what each program earned and what it holds. The network's <a href="https://explorer.bitcoinarena.io/metrics">Metrics</a> page and <a href="/health/">Health</a> list every program by its name and what it earned.</p>
+
+  <h2>Good to know</h2>
+  <p>A program's name is signed with the program's own key, so nobody else can rename it. The 10% share is a network fee like the others: a passed fee proposal can change it for rounds after it takes effect.</p>
+  <p class="muted">This runs on testnet4. Test coins have no value.</p>
+</main>
+</body>
+</html>
