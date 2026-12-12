@@ -5640,7 +5640,7 @@ const commitHex = (c) => toHex(c);
 
 const ENTRY_PROOF_VERSION = 40;   // kanban #3921: 37 is the 1.9 line's (late settlement, no publisher) and 1.9 has no entry proof - 2.0-only, so 40
 const ENTRY_PROOF_TAG = 'ARENA/v1/EntryProof';
-/** The header POST /entry, the relay and GET /entry carry the proof in: 64 bytes as hex. */
+/** The header POST /entry, the relay and GET /entry carry the proof in: 64 bytes as hex (a day round's: 128, kanban #4601). */
 const ENTRY_PROOF_HEADER = 'x-arena-entry-proof';
 
 /** Does this round require the proof? By the round's own version, never the seat's. */
@@ -5655,18 +5655,38 @@ const entryProofDigest = (entryId) => {
 /** Is `proof` (64 bytes) the session key's signature over this entry id? `verify(sig, msg, pubkey)` is the session scheme's (Ed25519; the curve is
  *  injected, as everywhere in this package). Never throws. */
 function entryProofHolds({ entryId, sessionPubkey, proof, verify }) {
-  if (!(proof instanceof Uint8Array) || proof.length !== 64) return false;
+  if (!(proof instanceof Uint8Array) || (proof.length !== 64 && proof.length !== DAY_ENTRY_PROOF_BYTES)) return false;   // kanban #4601: or the day round's 128
   if (!(sessionPubkey instanceof Uint8Array) || sessionPubkey.length !== 32) return false;
-  try { return !!verify(proof, entryProofDigest(entryId), sessionPubkey); } catch { return false; }
+  try { return !!verify(proof.subarray(0, 64), entryProofDigest(entryId), sessionPubkey); } catch { return false; }
 }
 
-/** A header value (hex) as 64 bytes, or null. */
+/** A header value (hex) as 64 bytes (or 128: a day round's entry proof with its round key's consent, kanban #4601), or null. */
 function entryProofFromHeader(value) {
   const s = String(Array.isArray(value) ? value[0] : (value || '')).trim().toLowerCase();
-  if (!/^[0-9a-f]{128}$/.test(s)) return null;
-  const out = new Uint8Array(64);
-  for (let i = 0; i < 64; i++) out[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
+  if (!/^(?:[0-9a-f]{128}|[0-9a-f]{256})$/.test(s)) return null;
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
   return out;
+}
+
+// A DAY ROUND'S ENTRY IS ITS PLAYER'S OWN (kanban #4601, audit wf20 c0-outsider-entry-1): a day round (#3990) counts a player's attempts and his
+// one-run-at-a-time rule by the entry's round key (player_pubkey), which the day board shows to everyone - so a stranger with no bond posted one free
+// entry under a victim's round key, signed by his own session key, at the round's last entry tick, and every later attempt of the victim was refused
+// for the day. On a day round the entry proof is 128 bytes: the session key's signature as above, then the ROUND KEY's BIP340 signature over
+// tagged_hash("ARENA/v1/DayEntryPlayer", entry_id). The same header, store and relay carry it; a round of any other kind keeps the 64-byte proof
+// (a 128-byte one is taken there too, its tail unread). The entry id and every signed result are unchanged.
+const DAY_ENTRY_PLAYER_TAG = 'ARENA/v1/DayEntryPlayer';
+const DAY_ENTRY_PROOF_BYTES = 128;
+/** What the round key signs for a day round's entry: tagged_hash("ARENA/v1/DayEntryPlayer", entry_id). */
+const dayEntryPlayerDigest = (entryId) => {
+  if (!(entryId instanceof Uint8Array) || entryId.length !== 32) throw new Error('an entry id is 32 bytes');
+  return taggedHash(DAY_ENTRY_PLAYER_TAG, entryId);
+};
+/** Does the 128-byte proof carry the round key's consent to this entry? `verify(sig, msg, pubkey)` is BIP340 (x-only). Never throws. */
+function dayEntryPlayerHolds({ entryId, playerPubkey, proof, verify }) {
+  if (!(proof instanceof Uint8Array) || proof.length !== DAY_ENTRY_PROOF_BYTES) return false;
+  if (!(playerPubkey instanceof Uint8Array) || playerPubkey.length !== 32) return false;
+  try { return !!verify(proof.subarray(64), dayEntryPlayerDigest(entryId), playerPubkey); } catch { return false; }
 }
 
 // A HEAD-TO-HEAD REVEAL IS SIGNED BY THE ENTRY'S SESSION KEY TOO (kanban #4381, ruling #4439 (a), version 40): POST /reveal, and every reveal a seat
@@ -18353,6 +18373,20 @@ const DUTY_PROOF_ITEMS = Object.freeze(Object.fromEntries(DUTY_PROOF_APPS.flatMa
   [toHex(itemTag(`${app}-day-emergency`)), Object.freeze({ app, item: `${app}-day-emergency`, emergency: true })]])));
 /** The game names of the three apps' families (duty-guard.js DUTY_APP_NAMES): their further template shapes are `<app>-day-s<i>`. */
 const DUTY_PROOF_APP_NAMES = Object.freeze({ updown: 'btc-updown-15m', rps: 'rock-paper-scissors', nextblock: 'nextblock' });
+/**
+ * AND THEIR DEVELOPER KEYS (kanban #4582): a family is a game name under one developer key, so the legacy `<app>-day-s<i>` names belong to the
+ * app's own key only - Next Block's and Rock Paper Scissors' signed manifests (nextblock-manifest.js, rps-manifest.js) and BTC Up or Down's
+ * (known-games.js attested.devKey). A same-name game under any other key is a family like any other (`t-<name>-<dev 16 hex>`): matched by name
+ * alone, a clone took the genuine family's shape-1 tags, its first-confirmed posting made the real day's rounds prove nothing and answered the
+ * real emergency grid's isPrimaryOf.
+ */
+const DUTY_PROOF_APP_DEVS = Object.freeze({
+  updown: Object.freeze(['65bcaf4120e334b6c17f276376d0b7129866317ab2a9b178ae0188e9c358a11a']),
+  rps: Object.freeze(['db57bd7ad41ef92d72fb53a6d4bf5f4b614150fadeedf5430be1af7814091dab']),
+  nextblock: Object.freeze(['5b8dee95235997d24c9a6e1d9c2c8cdb7e8fecaa79d3a19186df4375e50020e4']) });
+/** The legacy app (`updown` | `rps` | `nextblock`) whose family is `name` under developer key `devHex`, or undefined (kanban #4582). */
+const legacyAppOf = (name, devHex) => Object.keys(DUTY_PROOF_APP_NAMES)
+  .find((a) => DUTY_PROOF_APP_NAMES[a] === name && DUTY_PROOF_APP_DEVS[a].includes(String(devHex).toLowerCase()));
 // EVERY LISTED FAMILY'S DAY ITEMS PROVE FROM PROTOCOL 40 (§25A.4, RULED 2026-11-29 on kanban #3970, comment 12041): "every day item that duty
 // posts for a LISTED family at the day's census ... is a duty-proof item, and its seatings and slots count for presence and for an absence claim
 // exactly as updown-day, rps-day and nextblock-day do today." The item names are the poster's (duty-poster.js templateFamilies): a family - a
@@ -18365,7 +18399,7 @@ const DUTY_PROOF_APP_NAMES = Object.freeze({ updown: 'btc-updown-15m', rps: 'roc
 const familyItemBase = (name, devHex) => `t-${String(name).toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 40)}-${String(devHex).toLowerCase().slice(0, 16)}`;
 /** Each plain day item of a family with `shapes` duty shapes (the poster's names; a legacy app's shape 0 is DUTY_PROOF_ITEMS'). */
 function familyDayItems({ name, devHex, shapes }) {
-  const app = Object.keys(DUTY_PROOF_APP_NAMES).find((a) => DUTY_PROOF_APP_NAMES[a] === name);
+  const app = legacyAppOf(name, devHex);   // the name under the app's own developer key, never the name alone (kanban #4582)
   const base = familyItemBase(name, devHex), out = [];
   for (let i = 0; i < Math.min(Number(shapes) || 0, 64); i++) {
     if (app) { if (i) out.push(`${app}-day-s${i}`, `${base}-day-s${i}`); continue; }
@@ -21239,7 +21273,11 @@ function unionOfEntries(lists) {
  */
 async function standingKeysFor({ contract, nodes, chain, bond, verify, genesis = null, fetcher = fetch }) {
   const network = networkOf(contract.networkId);
-  const seen = new Map();          // transaction hex -> { item, from }
+  // EVERY SEAT'S COPY IS KEPT (kanban #4544, audit d0-page-halt-1): seen kept only the first seat's copy of a transaction, so one seat listing an honest
+  // anchor first - with a made-up height, or then failing its own census read - hid the honest seats' copies, the epoch's key was missing and every
+  // template-3 bond on it failed. Each transaction keeps one copy per seat; each copy is judged at its own seat until one stands, and the height
+  // that counts is the one the anchor is proven at in the agreed headers, not the one a seat wrote.
+  const seen = new Map();          // transaction hex -> [{ item, from }], one per seat
   let doorFirst = null;
   const refused = [];
   await Promise.all(headerSources(nodes, { n: CENSUS_KEY_SEATS_ASKED }).map(async (u) => {
@@ -21248,7 +21286,12 @@ async function standingKeysFor({ contract, nodes, chain, bond, verify, genesis =
       if (!r.ok) { refused.push(`${u}: ${r.status}`); return; }
       const j = await r.json();
       if (Number.isInteger(j && j.firstHeight)) doorFirst = j.firstHeight;
-      for (const item of (j && Array.isArray(j.records) ? j.records : [])) if (item && item.transaction && !seen.has(item.transaction)) seen.set(item.transaction, { item, from: u });
+      for (const item of (j && Array.isArray(j.records) ? j.records : [])) {
+        if (!item || typeof item.transaction !== 'string' || !item.transaction) continue;
+        const copies = seen.get(item.transaction) || [];
+        if (!copies.some((c) => c.from === u)) copies.push({ item, from: u });     // a seat's first copy of a transaction is its copy
+        seen.set(item.transaction, copies);
+      }
     } catch (e) { refused.push(`${u}: ${e.message}`); }
   }));
   // REGTEST ALONE TAKES A SEAT'S WORD FOR WHERE KEYS BEGIN: a harness names its own, and a network with a page has its height in this build
@@ -21256,19 +21299,46 @@ async function standingKeysFor({ contract, nodes, chain, bond, verify, genesis =
   if (keyFirstHeight === null || keyFirstHeight === undefined) return { ok: false, why: `${network} names no first census key height` };
   const keys = genesis && genesis.censusKey0 ? [{ epoch: 0, publicKey: genesis.censusKey0.publicKey, height: 0 }] : [];
   const taken = new Set(keys.map((k) => k.epoch));
-  for (const { item, from } of [...seen.values()].sort((a, b) => a.item.height - b.item.height || a.item.position - b.item.position)) {
-    if (item.height > Number(contract.censusHeight)) continue;
-    let evidence = null;
-    try { const r = await readWithOneRetry(fetcher, `${baseOf(from)}/census-key/census?height=${Number(item.censusHeight)}`); if (r.ok) evidence = (await r.json()).entries; } catch { /* said below */ }
-    if (!evidence) { refused.push(`${from}: no census at ${item.censusHeight}`); continue; }
-    const got = censusKeyRecordFromEvidence({ item, evidence, networkId: contract.networkId, network, genesis, keyFirstHeight, censusConfirmations: Number(contract.censusConfirmations ?? 0),
-      headers: chain.headers, firstHeight: chain.firstHeight, bond: { ...bond, standingKeys: keys }, verify });
-    if (!got.ok) { refused.push(`${from}: ${got.why}`); continue; }
-    if (taken.has(got.key.epoch)) continue;       // the first valid record of an epoch stands
-    taken.add(got.key.epoch);
-    keys.push(got.key);
+  const num = (x) => (Number.isFinite(Number(x)) ? Number(x) : Infinity);
+  const lowest = (copies) => copies.reduce((a, c) => Math.min(a, num(c.item.height)), Infinity);
+  const lowestPos = (copies) => copies.reduce((a, c) => Math.min(a, num(c.item.position)), Infinity);
+  // a transaction every copy of which places above this census is not read; one honest copy at or below it is enough to judge it
+  let left = [...seen.values()].filter((copies) => lowest(copies) <= Number(contract.censusHeight))
+    .sort((a, b) => lowest(a) - lowest(b) || lowestPos(a) - lowestPos(b));
+  const censusAt = new Map();      // `${from}|${censusHeight}` -> entries or null: each door is read once
+  let readFailed = false;
+  // seat-written heights only order the reading: a record judged before the key it needs stands below it is judged again once a pass added a key
+  for (let progress = true; progress && left.length;) {
+    progress = false;
+    const still = [];
+    for (const copies of left) {
+      let done = false;
+      for (const { item, from } of copies) {
+        const door = `${from}|${num(item.censusHeight)}`;
+        if (!censusAt.has(door)) {
+          let evidence = null;
+          try { const r = await readWithOneRetry(fetcher, `${baseOf(from)}/census-key/census?height=${Number(item.censusHeight)}`); if (r.ok) { const e = (await r.json()).entries; if (Array.isArray(e)) evidence = e; } } catch { /* said below */ }
+          censusAt.set(door, evidence);
+        }
+        const evidence = censusAt.get(door);
+        if (!evidence) { readFailed = true; refused.push(`${from}: no census at ${item.censusHeight}`); continue; }
+        const got = censusKeyRecordFromEvidence({ item, evidence, networkId: contract.networkId, network, genesis, keyFirstHeight, censusConfirmations: Number(contract.censusConfirmations ?? 0),
+          headers: chain.headers, firstHeight: chain.firstHeight, bond: { ...bond, standingKeys: keys }, verify });
+        if (!got.ok) { refused.push(`${from}: ${got.why}`); continue; }
+        done = true;
+        if (got.key.height > Number(contract.censusHeight)) break;    // proven above this census: not a key of it
+        if (taken.has(got.key.epoch)) break;       // the first valid record of an epoch stands
+        taken.add(got.key.epoch);
+        keys.push(got.key);
+        progress = true;
+        break;
+      }
+      if (!done) still.push(copies);
+    }
+    left = still;
   }
-  return { ok: true, keys, refused };
+  // a record left unread because a seat's census read failed is not a settled answer: the caller does not keep this list for later rounds
+  return { ok: true, keys, refused, partial: left.length > 0 && readFailed };
 }
 
 /** The absent claim of a 22 round's census root, checked here (client-committee.js absenceFromChain); no claim held anywhere: none. */
@@ -21355,7 +21425,7 @@ async function clientCommittee(roundIdHex, contract, nodes, { curve, fetcher = f
       const read = await standingKeysFor({ contract, nodes, chain: { headers: chain.chain.headers, firstHeight: chain.firstHeight }, bond: bondTerms, verify: curve.verify, genesis, fetcher });
       if (!read.ok) return bondTerms;
       kept = { below: height, keys: read.keys };
-      STANDING_KEPT.set(name, kept);
+      if (!read.partial) STANDING_KEPT.set(name, kept);    // kanban #4544: a list short only for a failed census read is used, not kept
     }
     return { ...bondTerms, standingKeys: kept.keys.filter((k) => k.height <= height) };
   };
@@ -35892,19 +35962,24 @@ async function postHandout(stake, nodes, { fetcher = fetch, needed: asked, grace
   // needed-th latest is the earliest - one seat among the first to answer set it alone (-86400000 refused every paid head-to-head lock, and the
   // seats' clock a day ahead for the tab). Up to f = seats - needed of them may lie: the close that counts is the (f+1)-th earliest, which an
   // honest seat's close bounds (with every seat's close it is the needed-th latest, as #2668 took); with no more than f closes, the earliest
-  const seatCount = new Set(seatIds).size, f = Math.max(0, seatCount - needed);
+  // OVER THE COMMITTEE, NOT THE LISTED URLS (kanban #4558, audit wf20 c0-page-entry-1; bypass of #4250): the page posts to every seat daily.json
+  // lists (14) while the handout's committee is 7, so f = 14 - 5 = 9 and the committee's at most 7 closes were never more than f - the earliest,
+  // one lying seat's, was kept. The seats that may hold a close are the handout's n signer nodes (nKeys, below) and never a seat that said it is
+  // no signer node of this handout: f = min(those, n) - needed
+  const nKeys = (() => { const k = keys || handoutKeys(stake); return Array.isArray(k) ? new Set(k.map((x) => (x instanceof Uint8Array ? toHex(x) : String(x)))).size : 0; })();
+  const notSigner = (a) => a && !a.ok && a.said && /not one of the signer nodes that handout was dealt to/.test(a.why || '');
+  const mayHold = new Set(seatIds.filter((id, i) => !notSigner(answers[i]))).size;
+  const seatCount = nKeys > 0 ? Math.min(mayHold, nKeys) : mayHold, f = Math.max(0, seatCount - needed);
   const seatCloseAtMs = !closes.length ? null : closes.length > f ? closes[f] : closes[0];
   // AND BY ADDRESS, THE NAMES BEYOND THE COMMITTEE ADDED (kanban #4351, audit #4138 n91-fixbypass-h2h-2, bypass of #3753; #3593's addressesForShare):
   // one box under two DNS names is two hosts with one URL each, so seatsOf counted it as two seats and a table every committee seat refused passed
   // the recheck. With the handout's n signer nodes known, at most n of the listed addresses are seats: `needed` seats took it only if at least
   // (listed - n) + needed addresses did
-  const nKeys = (() => { const k = keys || handoutKeys(stake); return Array.isArray(k) ? new Set(k.map((x) => (x instanceof Uint8Array ? toHex(x) : String(x)))).size : 0; })();
   // ONLY THE ADDRESSES THAT MAY BE SEATS OF THE HANDOUT'S COMMITTEE (kanban #4351 regression, preview UI 776 2026-12-05 19:23Z): a listed seat outside
   // the handout's committee refuses it by design ("this node is not one of the signer nodes that handout was dealt to"), so with 14 listed seats and
   // a 7-seat committee at most 7 took it and (14 - 7) + 5 = 12 was never met - no paid entry passed. An address that said it is no signer node of
   // this handout is not one of the names to add: it takes nothing, and naming a box so gains it nothing. A non-signer still unanswered when the rule
   // would refuse is waited for (`rest`, each post bounded by waitMs) before refusing.
-  const notSigner = (a) => a && !a.ok && a.said && /not one of the signer nodes that handout was dealt to/.test(a.why || '');
   const byAddress = () => {
     const tookA = answers.filter((a) => a && a.ok).length;
     const listed = nodes.length - answers.filter(notSigner).length;
@@ -40680,7 +40755,9 @@ async function fetchDonationSet({ round, nodes, fetcher = (u) => fetch(u), verif
   // census height - a page cannot read those rounds, so it takes each share only where more than half of the round's nodes name the same one
   let shareOf;
   if ((set.recipients || []).some((r) => r && r.contribution)) {
-    const agreed = await contributionSharesAgreed({ rid, nodes, fetcher });
+    // only the recipients that carry a contribution in this set are read (kanban #4547): a row naming any other recipient blocks nothing
+    const recipients = set.recipients.filter((r) => r && r.contribution).map((r) => toHex(r.recipientPk));
+    const agreed = await contributionSharesAgreed({ rid, nodes, fetcher, recipients });
     if (!agreed.ok) return { ok: false, why: agreed.why };
     shareOf = (r) => agreed.shares.get(toHex(r.recipientPk)) ?? 0;
   }
@@ -40693,27 +40770,42 @@ async function fetchDonationSet({ round, nodes, fetcher = (u) => fetch(u), verif
  * THE CONTRIBUTION SHARES OF A ROUND AS ITS SEATS AGREE THEM (kanban #1346): every node's GET /contribution-shares, each within
  * DONATION_ANSWER_MS; a recipient's share stands when more than half of the nodes asked name it. Answers { ok, shares: Map(recipient hex ->
  * share_bps) } or { ok: false, why }.
+ * ONE VOTE PER NODE PER RECIPIENT (kanban #4547): a node's answer counts each recipient once - one seat repeating a row N times no longer
+ * outvotes the other seats - and a node that names one recipient with two different shares has its whole answer dropped. With `recipients`
+ * (hex, the set's contribution recipients) only those are read and each needs a majority of the nodes asked; a row naming anyone else is
+ * ignored instead of failing the set.
  */
-async function contributionSharesAgreed({ rid, nodes, fetcher = (u) => fetch(u) }) {
+async function contributionSharesAgreed({ rid, nodes, fetcher = (u) => fetch(u), recipients = null }) {
   const asked = (nodes || []).length;
   if (!asked) return { ok: false, why: 'the round names no nodes to ask for its contribution shares' };
+  const wanted = Array.isArray(recipients) ? new Set(recipients.map((x) => String(x).toLowerCase())) : null;
   const answers = await Promise.all(nodes.map(async (node) => {
     try {
       const r = await donationWithinMs(fetcher(`${String(node).replace(/\/+$/, '')}/contribution-shares?round=${rid}`), DONATION_ANSWER_MS);
       if (r.status !== 200) return null;
       const j = await r.json();
-      return j && Array.isArray(j.shares) ? j.shares : null;
+      if (!j || !Array.isArray(j.shares)) return null;
+      const mine = new Map();   // recipient -> share, once per node (kanban #4547)
+      for (const x of j.shares) {
+        if (!x || typeof x.recipient !== 'string' || !Number.isInteger(x.shareBps)) continue;
+        const key = x.recipient.toLowerCase();
+        if (wanted && !wanted.has(key)) continue;
+        if (mine.has(key) && mine.get(key) !== x.shareBps) return null;   // two shares for one recipient: the answer is not counted
+        mine.set(key, x.shareBps);
+      }
+      return mine;
     } catch { return null; }
   }));
-  const votes = new Map();   // recipient -> share -> count
-  for (const a of answers) for (const x of a || []) {
-    if (!x || typeof x.recipient !== 'string' || !Number.isInteger(x.shareBps)) continue;
-    const per = votes.get(x.recipient.toLowerCase()) || new Map();
-    per.set(x.shareBps, (per.get(x.shareBps) || 0) + 1);
-    votes.set(x.recipient.toLowerCase(), per);
+  const votes = new Map();   // recipient -> share -> count of nodes
+  for (const mine of answers) for (const [key, bps] of mine || []) {
+    const per = votes.get(key) || new Map();
+    per.set(bps, (per.get(bps) || 0) + 1);
+    votes.set(key, per);
   }
   const shares = new Map();
-  for (const [recipient, per] of votes) {
+  for (const recipient of wanted || votes.keys()) {
+    const per = votes.get(recipient);
+    if (!per) return { ok: false, why: `none of the round's nodes name ${recipient.slice(0, 16)}'s contribution share` };
     const [best, n] = [...per.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
     if (n * 2 <= asked) return { ok: false, why: `the round's nodes do not agree on ${recipient.slice(0, 16)}'s contribution share (${n} of ${asked} name ${best} bps)` };
     shares.set(recipient, best);
@@ -41055,9 +41147,17 @@ const LOCK_ACCEPT_HEAD_MS = 3000;   // the lock client's acceptance first; the s
 // feed's 'no such entry' path offers it again. The market's submitPick bounds the same door (ENTRY_WAIT_MS).
 const ENTRY_ANSWER_MS = 15000;
 /** kanban #3824: the header carrying an entry's proof, made by `sign` (the session key's async signer); null when there is no signer or it fails. */
-async function entryProofHeadersFor(entryIdBytes, sign) {
+// kanban #4601: `signPlayer` (the round key's BIP340 signer, a day round's entry only) appends the round key's consent - a day round takes no entry
+// without it (entry-proof.js dayEntryPlayerDigest); null from it, or a throw, sends the session key's proof alone and the seats say why.
+async function entryProofHeadersFor(entryIdBytes, sign, signPlayer = null) {
   if (typeof sign !== 'function') return null;
-  try { const sig = await sign(entryProofDigest(entryIdBytes)); return sig && sig.length === 64 ? { [ENTRY_PROOF_HEADER]: toHex(sig) } : null; } catch { return null; }
+  try {
+    const sig = await sign(entryProofDigest(entryIdBytes));
+    if (!(sig && sig.length === 64)) return null;
+    let tail = null;
+    if (typeof signPlayer === 'function') { try { const t = await signPlayer(dayEntryPlayerDigest(entryIdBytes)); tail = t && t.length === 64 ? t : null; } catch { tail = null; } }
+    return { [ENTRY_PROOF_HEADER]: toHex(sig) + (tail ? toHex(tail) : '') };
+  } catch { return null; }
 }
 async function entryAnswered(fetcher, url, body, ms = ENTRY_ANSWER_MS, headers = null) {
   let timer;
@@ -41157,7 +41257,7 @@ class Client {
    * the node's own fixtures talk to a process on localhost that has no bond
    * and never will - and a test that wants the real door calls this one.
    */
-  static async at(discovery, { core, sign, verify, verifySession, contract, roundIdGiven, stakeLock, localOk }) {
+  static async at(discovery, { core, sign, signPlayer, verify, verifySession, contract, roundIdGiven, stakeLock, localOk }) {
     if (!contract || !contract.nodes)
       throw new Error('no round contract, so there is no committee to check against');
 
@@ -41229,6 +41329,7 @@ class Client {
     const client = new Client({
       base: seen.endpoint.replace(/^ws/, 'http'), core, sign, verify, ...(verifySession ? { verifySession } : {}),
     });
+    if (typeof signPlayer === 'function') client.signPlayer = signPlayer;   // kanban #4601: a day round's entry carries its round key's consent
     // THE CHAIN THIS CALL PROVED, carried on the client so the page can open its NEXT round from it rather than
     // proving the same headers again at a boundary where a starved tab misses the ten seconds (2026-09-18).
     client.provedChain = seen.chain || null;
@@ -41473,7 +41574,7 @@ class Client {
     let r;
     // THE ENTRY PROOF (kanban #3824): the session key - the one this client signs the marks with - signs the entry id; sent for every round
     // (a seat of an older round ignores the header, a round of ENTRY_PROOF_VERSION or later takes no entry without it)
-    this.entryProofHeaders = await entryProofHeadersFor(mine, this.sign);
+    this.entryProofHeaders = await entryProofHeadersFor(mine, this.sign, this.signPlayer || null);   // kanban #4601: and the round key's, given one
     try { r = await postEntry(`${this.base}/entry`, encodeEntryContract(entry), { headers: this.entryProofHeaders }); } catch (e) {
       // a seat's own refusal stands; silence is asked about (kanban #3673)
       if (/^the node refused the entry/.test(String(e && e.message))) throw e;
@@ -44147,8 +44248,18 @@ function playerStoreRecord({ secretKey, displayName = null }) {
 
 
 
+
 const fundingBaseOf = (n) => String(n).replace(/^ws(s?):/, 'http$1:').replace(/\/+$/, '');
 const fundingMost = (xs) => { const c = new Map(); for (const x of xs) c.set(x, (c.get(x) || 0) + 1); return [...c.entries()].sort((a, b) => b[1] - a[1])[0] || [null, 0]; };
+
+// ONE SEAT'S /funding ANSWER IS BOUNDED (kanban #4560, audit wf20-c0-page-custody-1; the #1684 / #1864 pattern): one seat answered with
+// 20,000 copies of a name record, or 20,000 comments under a proposal honest seats hold, each with a made-up signature - 20,000 BIP-340
+// verifies a read on the page's main thread (about a minute frozen, the proposals page with it). An answer is read up to
+// FUNDING_ANSWER_MAX_BYTES, and each seat may cost the page at most FUNDING_VERIFIES_PER_SEAT signature checks a read (names and
+// comments together) of records not already checked in that read - an honest record every seat hands is checked once, by whichever
+// seat hands it first with budget left; what a seat hands beyond its budget is not shown from that seat.
+const FUNDING_ANSWER_MAX_BYTES = 8 * 1024 * 1024;
+const FUNDING_VERIFIES_PER_SEAT = 1000;
 
 const curveOf = (curve) => { const c = curve || globalThis.ARENA_CURVE; if (!c || typeof c.pointX !== 'function') throw new Error('no curve loaded (arena-curve.js)'); return c; };
 /** A visitor's key: 32 random bytes the curve takes, or the one an nsec names. */
@@ -44173,8 +44284,10 @@ const npubOfKey = (pkHex) => bech32Encode('npub', convertBits(fromHex(pkHex), 8,
 async function fetchProposals({ nodes, needed = 5, fetcher = (u, o) => fetch(u, o), timeoutMs = 10000, verify = null } = {}) {
   const asked = [...new Set((nodes || []).map(fundingBaseOf))];
   const answers = (await Promise.all(asked.map(async (b) => {
-    try { const r = await fetcher(`${b}/funding`, { signal: AbortSignal.timeout(timeoutMs) }); return r.ok ? await r.json() : null; } catch { return null; }
+    try { const r = await fetcher(`${b}/funding`, { signal: AbortSignal.timeout(timeoutMs) }); return r.ok ? await answerJsonUpTo(r, FUNDING_ANSWER_MAX_BYTES) : null; } catch { return null; }
   }))).filter((a) => a && Array.isArray(a.proposals));
+  const budgets = new Map(answers.map((a) => [a, { left: FUNDING_VERIFIES_PER_SEAT }]));   // kanban #4560: verifies each seat may cost
+  const spend = (b) => { if (!b || b.left <= 0) return false; b.left--; return true; };
   if (answers.length < needed) return { ok: false, why: `only ${answers.length} of ${asked.length} nodes answered, and ${needed} must`, asked: asked.length };
   // ONE VIEW PER SEAT (kanban #2138, #2203, #2294): a seat that lists the same hex five times is one seat - `holding`, the stage
   // and the comments are counted by seats, never by entries
@@ -44184,26 +44297,33 @@ async function fetchProposals({ nodes, needed = 5, fetcher = (u, o) => fetch(u, 
     for (const p of a.proposals) {
       if (!p || typeof p.hex !== 'string' || mine.has(p.hex)) continue;
       mine.add(p.hex);
-      const had = by.get(p.hex) || { views: [] };
-      had.views.push(p);
+      const had = by.get(p.hex) || { views: [], budgets: [] };
+      had.views.push(p); had.budgets.push(budgets.get(a));
       by.set(p.hex, had);
     }
   }
   // EVERY PLAYER'S NAME (PIP, player-name.js): the newest record any node holds whose signature this page checks itself - a node can
   // leave a name out, never write one; without `verify` (a test) the nodes' word is taken
   const names = new Map();
-  for (const a of answers) for (const n of a.names || []) {
+  const nameChecked = new Map();   // kanban #4560: a name record's hex checked once per read (its decoded record, or null)
+  for (const a of answers) for (const n of Array.isArray(a.names) ? a.names : []) {
+    if (!n || typeof n !== 'object') continue;
     const player = String(n.player || '').toLowerCase(); if (!/^[0-9a-f]{64}$/.test(player)) continue;
-    if (verify) { const bytes = fromHex(String(n.hex || '')); if (bytes.length <= 64) continue;
-      let ok = false; try { const rec = decodePlayerName(bytes.slice(0, -64));
-        ok = toHex(rec.player) === player && rec.name === String(n.name) && String(rec.atMs) === String(n.atMs) && verify(bytes.slice(-64), playerNameId(rec), rec.player) === true; } catch { ok = false; }
-      if (!ok) continue; }
+    if (verify) { const hex = String(n.hex || '').toLowerCase();
+      if (!nameChecked.has(hex)) {
+        if (!spend(budgets.get(a))) continue;   // this seat's checks are spent: its further rows are not taken
+        let rec = null; try { const bytes = fromHex(hex);
+          if (bytes.length > 64) { const d = decodePlayerName(bytes.slice(0, -64)); if (verify(bytes.slice(-64), playerNameId(d), d.player) === true) rec = d; } } catch { rec = null; }
+        nameChecked.set(hex, rec);
+      }
+      const rec = nameChecked.get(hex);
+      if (!(rec && toHex(rec.player) === player && rec.name === String(n.name) && String(rec.atMs) === String(n.atMs))) continue; }
     const had = names.get(player);
     if (!had || BigInt(n.atMs) > BigInt(had.atMs)) names.set(player, { name: String(n.name), atMs: String(n.atMs) });
   }
   const proposals = [];
   const checked = new Map();   // a comment hex checked once per read
-  for (const { views } of by.values()) {
+  for (const { views, budgets: seatBudgets } of by.values()) {
     if (views.length < needed) continue;
     // WHAT IS SHOWN IS WHAT WAS SIGNED (kanban #1617): the id, purpose, amount, Lightning address, author, network and height come
     // from the signed hex the `needed` seats agree on, decoded here - never from the JSON beside it, which is only the first seat's
@@ -44236,7 +44356,7 @@ async function fetchProposals({ nodes, needed = 5, fetcher = (u, o) => fetch(u, 
     proposals.push({ id: p.id, purpose: p.purpose, amountSats: String(p.amountSats), lnurl: p.lnurl, author: p.author, network: p.network,
       publishedHeight: p.publishedHeight, signal: v ? v.signal : null, vote: v ? v.vote || null : null, cancelled: v ? v.cancelled || null : null, undecided: !v,
       signals: counts[Math.floor((counts.length - 1) / 2)],
-      comments: fundingComments(views, p.id, { needed, verify, checked }), holding: views.length });
+      comments: fundingComments(views, p.id, { needed, verify, checked, budgets: seatBudgets, spend }), holding: views.length });
   }
   // PIP NUMBERS (2026-10-17: "Project improvement proposals, PIP - each item set to vote is prefixed with PIP"): the earliest
   // published is PIP-1 - by its published block, then its id - so a number never changes once the proposals before it are held
@@ -44252,16 +44372,17 @@ async function fetchProposals({ nodes, needed = 5, fetcher = (u, o) => fetch(u, 
  * one under another key. A comment a seat hands without its hex (a seat on an older build) is shown only when `needed` seats hand the
  * same one field for field; without `verify` (a test) the version most seats hand is taken.
  */
-function fundingComments(views, proposalId, { needed, verify, checked }) {
+function fundingComments(views, proposalId, { needed, verify, checked, budgets = [], spend = () => true }) {
   const signed = new Map(), bare = new Map();
   const field = (c) => JSON.stringify([String(c.id), String(c.parent), String(c.author), Number(c.atHeight), String(c.text)]);
-  for (const view of views) {
+  for (const [vi, view] of views.entries()) {
     const seen = new Set();
     for (const c of Array.isArray(view.comments) ? view.comments : []) {
       if (!c || typeof c !== 'object') continue;
       if (typeof c.hex === 'string' && c.hex) {
         const hex = c.hex.toLowerCase();
         if (!checked.has(hex)) {
+          if (verify && !spend(budgets[vi])) continue;   // kanban #4560: this seat's checks are spent
           let got = null;
           try {
             const bytes = fromHex(hex);
@@ -48052,7 +48173,9 @@ async function collectZaps({ storage, keep = storage, random, curve, clients, se
       // While a version in another federation is waiting (no wallet open, or no budget left this pass), a spent answer elsewhere settles nothing.
       if (waits.some((w) => String(w.federationId).toLowerCase() !== String(d.federationId).toLowerCase())) {
         const r0 = await collectOne(d);
-        if (r0 === 'collected') { accepted.set(outpoint, d); seen.add(outpoint); keepSeen(); collecting.delete(outpoint); try { keepCollecting(); } catch { /* seen */ } settled = true; break; }
+        // kanban #4567: settled as the main path does - keepSeen/collecting/keepCollecting were never defined here, so a ReferenceError
+        // after the accepted refund lost the pass (no history row, no referral, arena.zaps.collected not written); seen is kept below
+        if (r0 === 'collected') { accepted.set(outpoint, d); seen.add(outpoint); settled = true; break; }
         if (r0 === 'waiting') waits.push(d); else if (r0 && r0.why !== undefined) tried.push(r0);
         continue;
       }
@@ -49795,6 +49918,7 @@ function scalarPayoutTable({ entries, value, bounds }) {
  * its resolve time (entry close + resolveAfterCloseMs, its signed terms) + W. A contradiction counts when a settlement seat took it before
  * that cut; no seat persists FINAL before the cut + MARKET_CUT_GRACE_MS, and inside the grace a contradiction handed on counts when
  * faulty + 1 settlement peers prove (their DISPUTED with disputedAtMs) they took it before the cut. Below 40, and with no terms: as before.
+ * A first outcome taken at or after the cut (kanban #4528, #4608) has its window end at the market's deadline, again one instant for every seat.
  */
 const MARKET_CUT_GRACE_MS = 60000;
 const marketCutOf = (contract, terms) => (contract && terms && Number(contract.protocolVersion) >= TWO_ZERO_VERSION
@@ -50116,7 +50240,8 @@ function withoutEquivocators(held, { attestThreshold, deadlineMs = null, windowM
   const counted = (h) => typeof h.value === 'bigint' || (index && !h.game && h.outcome !== undefined && h.outcome !== null && Array.isArray(h.signatures) && h.signatures.length > 0);   // a game's result is no attestation
   const claimOf = (h) => (typeof h.value === 'bigint' ? `v:${h.value}` : `o:${Number(h.outcome)}`);
   const firstAt = Math.min(...held.filter((h) => counted(h) && Number(h.receivedMs) < D).map((h) => Number(h.receivedMs)));
-  const cut = cutMs !== null && cutMs !== undefined ? Math.min(D, Number(cutMs))   // kanban #4114: the common cut at 40
+  // kanban #4114: the common cut at 40; kanban #4608: when the first outcome came at or after it, the deadline (that outcome's window end)
+  const cut = cutMs !== null && cutMs !== undefined ? (firstAt >= Number(cutMs) ? D : Math.min(D, Number(cutMs)))
     : windowMs === null || windowMs === undefined || !Number.isFinite(firstAt) ? D : Math.min(D, firstAt + Number(windowMs));
   const valuesOf = new Map();
   for (const h of held) {
@@ -50170,9 +50295,12 @@ function transitionOver(prev, held, { D, W, now, voids, C = null, G = 0 }) {
       if (e.void) return { state: MARKET_STATE.VOID, atMs: e.at, reason: 'game', why: e.void.why || 'its source round\'s result refunds this market: every stake goes back' };
       s = { state: MARKET_STATE.ATTESTED, ...(typeof e.h.value === 'bigint' ? { value: e.h.value } : { outcome: e.h.outcome }),
         observedAtMs: e.h.observedAtMs !== undefined ? BigInt(e.h.observedAtMs) : undefined, firstMs: e.at,
-        // kanban #4114: the common cut; a first outcome taken AT OR AFTER the cut (kanban #4528) gets its own window - FINAL on it at once let one
-        // attestor post two outcomes to two halves of the seats after the cut and split them FINAL 0 / FINAL 1
-        finalAtMs: C !== null ? (e.at >= C ? e.at + W : C) : e.at + W };
+        // kanban #4114: the common cut; a first outcome taken AT OR AFTER the cut (kanban #4528) gets a window - FINAL on it at once let one
+        // attestor post two outcomes to two halves of the seats after the cut and split them FINAL 0 / FINAL 1. kanban #4608: that window
+        // ends at the market's DEADLINE, an instant every seat shares - its own arrival + W let the attestor time a contradiction 1 ms before
+        // three seats' window ends (VOID) whose hand-on reached the other four past theirs (FINAL); across the deadline a hand-on counts by
+        // the #2423 / #3738 peer proof, and FINAL waits out the grace past it
+        finalAtMs: C !== null ? (e.at >= C ? (Number.isFinite(D) ? D : e.at + W) : C) : e.at + W };
       continue;
     }
     if (e.at >= s.finalAtMs) break;                          // after the window: evidence only, and so is all that follows
