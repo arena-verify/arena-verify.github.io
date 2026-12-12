@@ -1,0 +1,91 @@
+{
+ "node": [
+  "https://tn4.bitcoin-arena.io/guardian-1",
+  "https://tn4.bitcoin-arena.io/guardian-2",
+  "https://tn4.bitcoin-arena.io/guardian-3",
+  "https://tn4.bitcoin-arena.io/guardian-4",
+  "https://tn4.bitcoin-arena.io/guardian-5",
+  "https://tn4.bitcoin-arena.io/guardian-6",
+  "https://tn4.bitcoin-arena.io/guardian-7",
+  "https://tn4.bitcoin-arena.io/fed2-1",
+  "https://tn4.bitcoin-arena.io/fed2-2",
+  "https://tn4.bitcoin-arena.io/fed2-3",
+  "https://tn4.bitcoin-arena.io/fed2-4",
+  "https://tn4.bitcoin-arena.io/fed2-5",
+  "https://tn4.bitcoin-arena.io/fed2-6",
+  "https://tn4.bitcoin-arena.io/fed2-7"
+ ],
+ "bond": "https://beelink.tail1723e2.ts.net/guardian-1/bond",
+ "advert": "9511f46c434bb46d040def8b04a3f8f7329d453f3d3c55ecd661acdb6b1184e4d2157177510a762a1a111d5b605d16159fdfa4ecc8c199f6c1de99eb7909b071",
+ "federation": "fed11pqqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxyhkwatpwfjxjctwqqqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxghkwatpwfjxjctwqyqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxvhkwatpwfjxjctwqgqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxshkwatpwfjxjctwqvqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dx5hkwatpwfjxjctwqsqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxchkwatpwfjxjctwq5qr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxuhkwatpwfjxjctwqcqjqvm6uqddr6dmxk6k9ra26dzhuckkn5pkal52xj70cgxtxx6zhd67t8hpaa",
+ "gateway": [
+  "https://gw-a.bitcoin-arena.io/",
+  "https://gw-b.bitcoin-arena.io/",
+  "https://gw-c.bitcoin-arena.io/"
+ ],
+ "alt": {
+  "beelink.tail1723e2.ts.net": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/guardian-1": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/guardian-2": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/guardian-3": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/guardian-4": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/guardian-5": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/guardian-6": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/guardian-7": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/wallet": "tn4.bitcoin-arena.io",
+  "127.0.0.1:18777": "tn4-donate.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/fed2-1": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/fed2-2": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/fed2-3": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/fed2-4": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/fed2-5": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/fed2-6": "tn4.bitcoin-arena.io",
+  "beelink.tail1723e2.ts.net/fed2-7": "tn4.bitcoin-arena.io"
+ },
+ "testnet": {
+  "node": [
+   "https://tn4.bitcoin-arena.io/guardian-1",
+   "https://tn4.bitcoin-arena.io/guardian-2",
+   "https://tn4.bitcoin-arena.io/guardian-3",
+   "https://tn4.bitcoin-arena.io/guardian-4",
+   "https://tn4.bitcoin-arena.io/guardian-5",
+   "https://tn4.bitcoin-arena.io/guardian-6",
+   "https://tn4.bitcoin-arena.io/guardian-7",
+   "https://tn4.bitcoin-arena.io/fed2-1",
+   "https://tn4.bitcoin-arena.io/fed2-2",
+   "https://tn4.bitcoin-arena.io/fed2-3",
+   "https://tn4.bitcoin-arena.io/fed2-4",
+   "https://tn4.bitcoin-arena.io/fed2-5",
+   "https://tn4.bitcoin-arena.io/fed2-6",
+   "https://tn4.bitcoin-arena.io/fed2-7"
+  ],
+  "bond": "https://beelink.tail1723e2.ts.net/guardian-1/bond",
+  "advert": "9511f46c434bb46d040def8b04a3f8f7329d453f3d3c55ecd661acdb6b1184e4d2157177510a762a1a111d5b605d16159fdfa4ecc8c199f6c1de99eb7909b071",
+  "federation": "fed11pqqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxyhkwatpwfjxjctwqqqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxghkwatpwfjxjctwqyqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxvhkwatpwfjxjctwqgqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxshkwatpwfjxjctwqvqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dx5hkwatpwfjxjctwqsqr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxchkwatpwfjxjctwq5qr2vmhwden5te0vfjk2mrfde4juarpd9krzdejxdjnytn5wvhxuet59anh2ctjv35kzm3dxuhkwatpwfjxjctwqcqjqvm6uqddr6dmxk6k9ra26dzhuckkn5pkal52xj70cgxtxx6zhd67t8hpaa",
+  "gateway": [
+   "https://gw-a.bitcoin-arena.io/",
+   "https://gw-b.bitcoin-arena.io/",
+   "https://gw-c.bitcoin-arena.io/"
+  ],
+  "alt": {
+   "beelink.tail1723e2.ts.net": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/guardian-1": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/guardian-2": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/guardian-3": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/guardian-4": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/guardian-5": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/guardian-6": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/guardian-7": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/wallet": "tn4.bitcoin-arena.io",
+   "127.0.0.1:18777": "tn4-donate.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/fed2-1": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/fed2-2": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/fed2-3": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/fed2-4": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/fed2-5": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/fed2-6": "tn4.bitcoin-arena.io",
+   "beelink.tail1723e2.ts.net/fed2-7": "tn4.bitcoin-arena.io"
+  },
+  "arbiter": "https://putting-setting-virtue-cpu.trycloudflare.com"
+ }
+}
