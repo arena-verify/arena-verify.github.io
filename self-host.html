@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Host it yourself - Bitcoin Arena</title>
+<link rel="icon" href="arena-icon-32.png">
+<style>
+:root{--bg:#0d1220;--card:#151c2e;--line:#253049;--text:#e8ecf4;--mute:#8d98b0;--accent:#f0a040}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:16px}
+header{display:flex;align-items:center;gap:10px;margin:8px 0 16px}
+header img{width:40px;height:40px}
+header b{color:var(--accent);font-size:22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin-bottom:14px}
+h1{font-size:20px;margin:0 0 6px}
+p{margin:6px 0}
+ol{padding-left:0;list-style:none;margin:0}
+li{display:flex;gap:12px;margin:14px 0}
+li .n{flex:0 0 28px;height:28px;border-radius:50%;background:var(--accent);color:#1a1205;font-weight:700;display:flex;align-items:center;justify-content:center}
+code,pre{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
+pre{background:#0a0f1b;border:1px solid var(--line);border-radius:10px;padding:10px 12px;overflow-x:auto;margin:6px 0}
+.mute{color:var(--mute)}
+a{color:var(--accent)}
+.key{word-break:break-all}
+</style>
+</head>
+<body>
+<main>
+  <header><img src="arena-mark-44.webp" alt=""><b>Bitcoin Arena</b></header>
+  <div class="card">
+    <h1>Host it yourself</h1>
+    <p class="mute">You don't have to trust GitHub. Run your own copy of the login page in four steps.</p>
+    <ol>
+      <li><span class="n">1</span><div><b>Download the files</b>
+<pre>git clone https://github.com/arena-verify/arena-verify.github.io.git arena-login
+cd arena-login</pre></div></li>
+      <li><span class="n">2</span><div><b>Check the fingerprints</b>
+<pre>shasum -a 256 login.html index.html arena-client.js</pre>
+        <p class="mute">Every line must be the same as in <a href="https://github.com/arena-verify/arena-verify.github.io/blob/main/FINGERPRINTS.md">FINGERPRINTS.md</a>.</p></div></li>
+      <li><span class="n">3</span><div><b>Check who published them</b>
+        <p class="mute">FINGERPRINTS.md is signed by the Bitcoin Arena release key <code class="key">7ef3d6e6471b36e771da1e6e29432907ef22e35e422e8bf2893d55cec5c4c78e</code>. The signature is in FINGERPRINTS.md.sigs. A copy signed with another key is not ours.</p></div></li>
+      <li><span class="n">4</span><div><b>Open it</b>
+<pre>python3 -m http.server 8000</pre>
+        <p class="mute">Then open <code>http://localhost:8000/login.html?net=testnet</code> — or put the folder on your own web server or on IPFS.</p></div></li>
+    </ol>
+  </div>
+  <p class="mute" style="text-align:center;font-size:13px"><a href="login.html?net=testnet">Back to the login page</a> · <a href="https://github.com/arena-verify/arena-verify.github.io">Source on GitHub</a></p>
+</main>
+</body>
+</html>
