@@ -4,9 +4,9 @@ The SHA-256 of the files a browser loads first from https://arena-verify.github.
 never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6e6471b36e771da1e6e29432907ef22e35e422e8bf2893d55cec5c4c78e): FINGERPRINTS.md.sigs.
 
 ```
-63c30f3b2c15276be775ad622379e728aca7f8c81b554b9dcdaed1c547bc61f9  login.html
+cc02b584647e8cacad5f189dcc6de6f046a02edf11d7b0dd95ba6e3faeb14d3c  login.html
 2446e8f40645d673007740d2669a56ec34caa85c5202612b84b9fe00edbce050  index.html
-ab063299b19cd0d22d44c28b915062ce05c278b46a2560a17b5e104e6a57a98f  arena-client.js
+f5fc90f854e7869ce2316dce4016f07f417da2003a95a56a3d581623b80f8ab2  arena-client.js
 ```
 
-Published 2026-12-13T16:19:15Z: Root back on the rolled seats' client
+Published 2026-12-13T18:13:51Z: the seats' release dd9ddbfb7: node hints, faster sign-in, new game versions and CPU fixes
