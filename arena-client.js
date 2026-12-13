@@ -5714,6 +5714,25 @@ function dayEntryPlayerHolds({ entryId, playerPubkey, proof, verify }) {
 const REVEAL_PROOF_TAG = 'ARENA/v1/RevealProof';
 /** Does this round's reveal need the session key's signature? The entry proof's version, by the round's own version. */
 const requiresRevealProof = requiresEntryProof;
+/**
+ * A FROZEN CLIENT THAT CANNOT SIGN ITS REVEAL (kanban #4885, 2026-12-13): Rock Paper Scissors version 16 (game 8842175c...) was signed with a hosted
+ * client whose frozen library sends a bare { move, salt } (#4736), and its days were posted before version 17 could be: every 2-player reveal of it
+ * was answered 403 and both entries FORFEITed. A round of such a game takes an UNSIGNED reveal as a round below 40 does - a reveal that carries a
+ * proof is still held to it. What the reveal proof added stays closed for these rounds by the entry proof (#3824, also from 40): only the owner of a
+ * session key makes an entry naming it, and the commitment is H(round || session key || move || salt) - so a move and salt open the commitment of
+ * their own player's entries only; a copy under another key (#3825) cannot reveal with them (audit-h2h-a10-3-1). By game id, never by a field a
+ * creator writes; the list is only ever the signed versions whose client predates #4736.
+ */
+const UNSIGNED_REVEAL_GAMES = Object.freeze(['8842175c7ff0a02d32f20686f50fc847f5d1dba2dd55729eca45c0d78f138ccf']);
+const hexOf32 = (b) => (b instanceof Uint8Array && b.length === 32 ? Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('') : '');
+/** Does a reveal of this round need the session key's proof, `proof` given or not (null/undefined: none)? `games`: the game ids whose client
+ *  cannot sign (UNSIGNED_REVEAL_GAMES). A round below 40: never; a round of such a game without a proof: no; otherwise as requiresRevealProof. */
+function revealProofNeeded(contract, proof, games = UNSIGNED_REVEAL_GAMES) {
+  if (!requiresRevealProof(contract)) return false;
+  if (proof != null) return true;
+  const id = hexOf32(contract.gameId);
+  return !(id && [...games].some((g) => String(g).toLowerCase() === id));
+}
 /** What the session key signs for a reveal: tagged_hash("ARENA/v1/RevealProof", round_id || entry_id || move || salt). */
 function revealProofDigest({ roundId, entryId, move, salt }) {
   if (!(roundId instanceof Uint8Array) || roundId.length !== 32) throw new Error('a round id is 32 bytes');
@@ -46184,7 +46203,13 @@ async function federationStatuses({ nodes, census, verify, fetcher = fetch, only
           if (!m.has(mark)) m.set(mark, { alarm: { ...f.alarm, from: u }, seats: new Set() });
           m.get(mark).seats.add(String(u));
         }
-        if (Number.isInteger(f.firstHeight)) add(firsts, fid, f.firstHeight);
+        // ONE AGE VOTE PER SEAT (kanban #4732): a seat's first row with a firstHeight is its only vote - one seat listing the genuine record
+        // twice at firstHeight 0 cast two and the lower median read a 10-block-old federation as ancient. It counts only if a record of this
+        // federation from that seat verifies (below)
+        if (Number.isInteger(f.firstHeight) && f.firstHeight >= 0) {
+          if (!firsts.has(fid)) firsts.set(fid, new Map());
+          if (!firsts.get(fid).has(String(u))) firsts.get(fid).set(String(u), f.firstHeight);
+        }
         const hex = String(f.record).toLowerCase();
         // THE RECORD IS FILED UNDER THE FEDERATION IT NAMES, NEVER UNDER THE SEAT'S LABEL (kanban #2154, #2222, a44 refute of #1684): one seat
         // listed federation A's genuine OPEN record under B's id and B, HALTED by its own guardians, showed OPEN. The body is decoded first
@@ -46266,8 +46291,11 @@ async function federationStatuses({ nodes, census, verify, fetcher = fetch, only
         ...(says ? { refusedSays: says } : {}),
         why: `${why ? `no record stands: ${why}` : 'no node holds a record of this federation'}${says ? ` - a refused record says ${says}, so no deposit or join` : ''}` };
     // ITS AGE (§23A.2, kanban #1323): the median of the first heights the seats hold of it - one seat cannot make a young federation look old
-    const fh = (firsts.get(fid) || []).slice().sort((a, b) => a - b);
-    const aged = fh.length ? { ...st, firstHeight: fh[Math.floor((fh.length - 1) / 2)] } : st;
+    // (kanban #4732): one vote per seat whose record of it verified in this read, and the UPPER median - at an even count the younger age, so a
+    // split read holds first deposits back rather than letting them in
+    const stood = new Set((verified.get(fid) || []).map((v) => String(v.from)));
+    const fh = [...(firsts.get(fid) || new Map())].filter(([u]) => stood.has(u)).map(([, h]) => h).sort((a, b) => a - b);
+    const aged = fh.length ? { ...st, firstHeight: fh[Math.floor(fh.length / 2)] } : st;
     out.set(fid, alarms.has(fid) ? { ...aged, alarm: alarms.get(fid), allows: { ...aged.allows, deposit: false } } : aged);
   }
   if (!out.size && failed.length) out.why = `no record stands: ${failed[0]}`;
@@ -52535,9 +52563,15 @@ async function fetchGames({ nodes, fetcher = fetch, answerMs = GAMES_ANSWER_MS, 
       got.nodes.push(node);
       // EVERY SEAT'S INFO IS KEPT, NOT THE FIRST ONLY (kanban #2851, #1489 r26-hosting-2): one seat answering first with a made-up `info` held
       // the tile's info for good and the developer's signed one, served by the other seats, was never checked; checkedGameInfo now tries each
+      // EACH INFO'S SEATS ARE COUNTED (kanban #4743): `infoSeats[i]` holds the distinct node keys that served infos[i], so checkedGameInfo
+      // takes the signed info most seats serve - one seat replaying the developer's older signed info (it carries no date) no longer sets the tip
       if (g.info && typeof g.info === 'object') {
         if (!got.infos) Object.defineProperty(got, 'infos', { value: [], enumerable: false });
-        if (got.infos.length < 8 && !got.infos.some((x) => JSON.stringify(x) === JSON.stringify(g.info))) got.infos.push(g.info);
+        if (!got.infoSeats) Object.defineProperty(got, 'infoSeats', { value: [], enumerable: false });
+        const text = JSON.stringify(g.info);
+        let at = got.infos.findIndex((x) => JSON.stringify(x) === text);
+        if (at < 0 && got.infos.length < 8) { got.infos.push(g.info); got.infoSeats.push(new Set()); at = got.infos.length - 1; }
+        if (at >= 0) got.infoSeats[at].add(key);
         if (!got.info) got.info = g.info;
       }
       // kanban #4148 (audit #4138 q90-page-hosting-1): each seat's count is its own unsigned word - kept only as a bounded integer, and the
@@ -52655,11 +52689,21 @@ async function gameClientFile({ game, url, digest, fetcher = fetch }) {
  * them - `verifyEd25519(sig, msg, pub)` may be async (the browser's). Anything else answers null and is not shown.
  */
 async function checkedGameInfo(game, verifyEd25519) {
-  // kanban #2851: each info the seats handed, the first one the developer key signed
-  for (const other of (game && Array.isArray(game.infos) ? game.infos : [])) {
-    if (other === game.info) continue;
-    const got = await checkedGameInfo({ ...game, info: other, infos: undefined }, verifyEd25519);
-    if (got) return got;
+  // kanban #2851: each info the seats handed, the first one the developer key signed.
+  // kanban #4743: in order of the seats that serve it (most first; a tie keeps the first seat's, `info`) - before, every other seat's was
+  // tried before the first seat's, so any one seat but the first replaying an older signed info (a new Lightning address re-signed under the
+  // same game id leaves the old one valid) set where every page's tip went
+  if (game && Array.isArray(game.infos) && game.infos.length) {
+    const seats = Array.isArray(game.infoSeats) ? game.infoSeats : [];
+    const ranked = game.infos.map((x, i) => ({ x, i, n: seats[i] instanceof Set ? seats[i].size : 0, first: x === game.info ? 0 : 1 }))
+      .sort((a, b) => (b.n - a.n) || (a.first - b.first) || (a.i - b.i));
+    const tried = ranked.map((r) => r.x);
+    if (game.info && !tried.includes(game.info)) tried.push(game.info);
+    for (const other of tried) {
+      const got = await checkedGameInfo({ ...game, info: other, infos: undefined, infoSeats: undefined }, verifyEd25519);
+      if (got) return got;
+    }
+    return null;
   }
   const info = game && game.info;
   if (!info || typeof info.description !== 'string' || typeof verifyEd25519 !== 'function') return null;
@@ -52893,218 +52937,78 @@ function seatEndpointsOf(entries, keys, { announced = null, localOk = false } = 
 // ---- arena-client/src/bootstrap-hints-compiled.js
 // SPDX-License-Identifier: LicenseRef-Bitcoin-Arena-1.0
 // Copyright (c) 2026 The Bitcoin Arena authors. See LICENSE.
-// WRITTEN BY tools/bootstrap-hints.mjs (kanban #3968, spec §25A.3 item 3) on 2026-11-28 from the census of 2 node(s): 42 endpoints,
-// 36 operators. Hints only - trusted for nothing; the page checks every census itself.
-const BOOTSTRAP_HINTS_AT = '2026-11-28';
+// WRITTEN 2026-12-13 from the public seat addresses (spec §25A.3 item 3): 14 endpoints, one per testnet seat. Public names only -
+// no tailnet or quick-tunnel names. Hints only - trusted for nothing; the page checks every census itself.
+const BOOTSTRAP_HINTS_AT = '2026-12-13';
 const BOOTSTRAP_HINTS = Object.freeze([
  {
-  "endpoint": "https://strip-passage-posing-exemption.trycloudflare.com",
-  "node": "0f8f93416ee5f09b3e78eab233eddd90f8f26dac606f9e97a0c9656a9ee85805",
-  "operator": null
- },
- {
-  "endpoint": "https://remaining-arbitrary-operations-satellite.trycloudflare.com",
-  "node": "0f8f93416ee5f09b3e78eab233eddd90f8f26dac606f9e97a0c9656a9ee85805",
-  "operator": null
- },
- {
-  "endpoint": "https://vm-24-70-ubuntu.tail787316.ts.net",
-  "node": "6d77fd04e33fb4fad2d482f99425e8f30d71f459fdc13a4366e5448e068fe456",
-  "operator": null
- },
- {
-  "endpoint": "https://realistic-ecology-municipal-modified.trycloudflare.com",
-  "node": "6d77fd04e33fb4fad2d482f99425e8f30d71f459fdc13a4366e5448e068fe456",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/t3-5",
-  "node": "e522ada1b2583c25ef4d1d544709abbcf7e834c27b860ce2c15e8cd6c1aa320e",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/guardian-6",
-  "node": "438af56fb35ea4b0509ebd24359c647762cb263f2e99adf6afd3b65e1a1eb0fa",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/t3-2",
-  "node": "ca358a0912ea242526ab23c3ba3c78d0bf342606758858b43a19538ec7ea4c75",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/t3-6",
-  "node": "3823fa524c3edbbbb0885c3332046935b4f804bd856ea8ef5aff8ef364cb88a7",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/t3-3",
-  "node": "03fe4bd579a21fa433ee5d70a4cb2b09aecf0d3f9c324a58a3e426c45e10a3f2",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/fed2-5",
-  "node": "965da6c8b0b86dc2594e5ca76dd7f92329a53cafd4b43167b31f6f13394004ff",
-  "operator": null
- },
- {
-  "endpoint": "https://hull-century-saints-gas.trycloudflare.com",
-  "node": "1ec20bcda7b0aa10d6a7f7c1e6b28bb7f20c0101a33592005cd8093a5a10291e",
-  "operator": null
- },
- {
-  "endpoint": "https://doll-probe-villages-interest.trycloudflare.com",
-  "node": "1ec20bcda7b0aa10d6a7f7c1e6b28bb7f20c0101a33592005cd8093a5a10291e",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/fed2-4",
-  "node": "32efc70da2f6a77aa50cfcd6d0572132675405b08d6767e6ff8f56665544e410",
-  "operator": null
- },
- {
-  "endpoint": "https://vm-24-130-ubuntu.tail5d1215.ts.net",
-  "node": "ef863bbc0e109720d9740feaeaa26c463a7afd898072ebaa14e82eee1345015f",
-  "operator": null
- },
- {
-  "endpoint": "https://nodes-attacks-variable-opposed.trycloudflare.com",
-  "node": "45faceb59c470350d0564bfecb8ed7ce33f03ece2dcfb29d38543541676a6749",
-  "operator": null
- },
- {
-  "endpoint": "https://catering-arcade-condo-favourite.trycloudflare.com",
-  "node": "b36828faa157020245eaa6ebcb4a02abd11f6805821765af72a70f797730261e",
-  "operator": null
- },
- {
-  "endpoint": "https://interesting-assumed-fourth-conflicts.trycloudflare.com",
-  "node": "b36828faa157020245eaa6ebcb4a02abd11f6805821765af72a70f797730261e",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/t3-4",
-  "node": "f4f6815a60d6c58bd4aa55f9ba64a3d9d97462a7fa5a3fd6017410563396204d",
-  "operator": null
- },
- {
-  "endpoint": "https://bitcoinarena-865010.arena-47rdw6.workers.dev",
-  "node": "b7de99f8b28722436cca19a0c31c752fc4807c025e923eb56ad520926109f4d9",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/guardian-7",
-  "node": "fefa194553c5ccbd851be273a407bfd2d9d11655539f1c2c6d10c88e960be391",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/fed2-1",
-  "node": "dc5194be7f23613c391e6572e84d4688d11dbe3320c9f602e91fa762e4ae4c5c",
-  "operator": null
- },
- {
-  "endpoint": "https://she-structures-motor-steve.trycloudflare.com",
-  "node": "aef73db713714dc3809940caec66765f78bd1bad63e10ab8507ff2aa18d94b68",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/guardian-2",
-  "node": "f4bfe620527f1b8da832e9ec2ef8cafa2bee6742a6e1189559c7f8db0bcbe17c",
-  "operator": null
- },
- {
-  "endpoint": "https://gone-overjoyed-banjo.ngrok-free.dev",
-  "node": "7eb5de566156b8756c3e60ea7902b056de8122689976973d2992db1f654ada57",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/guardian-1",
+  "endpoint": "https://seat1.testnet.bitcoinarena.io",
   "node": "2fca10904ca38498e45f073f7d7d8bbcfe8d75ba797fdf381cd6ca9b49e0c528",
   "operator": null
  },
  {
-  "endpoint": "https://vicyl-2a04-4e41-50-685e--5264-685e.free.pinggy.net",
-  "node": "2e578da384e5ef1708b78e3ab65aad118ad0abc23edfb70664c978561687befb",
+  "endpoint": "https://seat2.testnet.bitcoinarena.io",
+  "node": "f4bfe620527f1b8da832e9ec2ef8cafa2bee6742a6e1189559c7f8db0bcbe17c",
   "operator": null
  },
  {
-  "endpoint": "https://lucky-fleet-therefore-pricing.trycloudflare.com",
-  "node": "f8370b04ff23e26da34a0d6fb287ca33c0228de252888b134b11324be95f5498",
-  "operator": null
- },
- {
-  "endpoint": "https://arrangements-entity-kent-dale.trycloudflare.com",
-  "node": "f8370b04ff23e26da34a0d6fb287ca33c0228de252888b134b11324be95f5498",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/guardian-4",
-  "node": "a63a3cd4fdfcd4766aafac59051c789081735f6dfc93e9dca7b0a46fb751a510",
-  "operator": null
- },
- {
-  "endpoint": "https://intelligence-cho-happening-soft.trycloudflare.com",
-  "node": "07e5c9f621a0f08f45f0c2acea16e8f5d3e7d500264146ba27452809936bacf2",
-  "operator": null
- },
- {
-  "endpoint": "https://eastern-sig-generates-appearance.trycloudflare.com",
-  "node": "07e5c9f621a0f08f45f0c2acea16e8f5d3e7d500264146ba27452809936bacf2",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/fed2-7",
-  "node": "d5faf2946cc032c329438131c3266e9c5fe6c2ecee5df853c3a854265ad7022a",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/t3-1",
-  "node": "56a4f3577dc4f8e4e94f8b5b5b548030a0e3b2e2f6c68b4bc80c49ce6ba984c7",
-  "operator": null
- },
- {
-  "endpoint": "https://beelink.tail1723e2.ts.net/guardian-3",
+  "endpoint": "https://seat3.testnet.bitcoinarena.io",
   "node": "ba8f85d114b78e907e72f9379b49af8b841771723d849eccc33b7a0f40cf3827",
   "operator": null
  },
  {
-  "endpoint": "https://beelink.tail1723e2.ts.net/fed2-8",
-  "node": "0656b934176f0920e057bfe68ba04feb0522990acc4c3f5d121d2b326492a0c6",
+  "endpoint": "https://seat4.testnet.bitcoinarena.io",
+  "node": "a63a3cd4fdfcd4766aafac59051c789081735f6dfc93e9dca7b0a46fb751a510",
   "operator": null
  },
  {
-  "endpoint": "https://beelink.tail1723e2.ts.net/guardian-5",
+  "endpoint": "https://seat5.testnet.bitcoinarena.io",
   "node": "5549ca259d4cc2cfa758d37ac422195b722b99d6e18f038274c2b0824e410618",
   "operator": null
  },
  {
-  "endpoint": "https://beelink.tail1723e2.ts.net/fed2-3",
-  "node": "c6d5d34b071f72323dc6dd7df5aee33833602a17f8dbd41e3920b14e37817bfa",
+  "endpoint": "https://seat6.testnet.bitcoinarena.io",
+  "node": "438af56fb35ea4b0509ebd24359c647762cb263f2e99adf6afd3b65e1a1eb0fa",
   "operator": null
  },
  {
-  "endpoint": "https://beelink.tail1723e2.ts.net/fed2-6",
-  "node": "58bc28e89cce04178f7147bf502ea61d06b07b702935150dd6a8616009893518",
+  "endpoint": "https://seat7.testnet.bitcoinarena.io",
+  "node": "fefa194553c5ccbd851be273a407bfd2d9d11655539f1c2c6d10c88e960be391",
   "operator": null
  },
  {
-  "endpoint": "https://beelink.tail1723e2.ts.net/fed2-2",
+  "endpoint": "https://mseat1.testnet.bitcoinarena.io",
+  "node": "dc5194be7f23613c391e6572e84d4688d11dbe3320c9f602e91fa762e4ae4c5c",
+  "operator": null
+ },
+ {
+  "endpoint": "https://mseat2.testnet.bitcoinarena.io",
   "node": "ef11d0993785740958c540fcd946a12af3e330432348e6bf8d63c74e8e001986",
   "operator": null
  },
  {
-  "endpoint": "https://923cd820c36914.app.lhr.life",
-  "node": "2f41ebf6ce985bc95fa4fcf512cd94bd349468660d1669d8976f73b5094f1431",
+  "endpoint": "https://mseat3.testnet.bitcoinarena.io",
+  "node": "c6d5d34b071f72323dc6dd7df5aee33833602a17f8dbd41e3920b14e37817bfa",
   "operator": null
  },
  {
-  "endpoint": "https://beelink.tail1723e2.ts.net/t3-7",
-  "node": "09741a6ff6fcda78c8118c5d8b24679424a8d0acc05ddde85dc5267ac056d601",
+  "endpoint": "https://mseat4.testnet.bitcoinarena.io",
+  "node": "32efc70da2f6a77aa50cfcd6d0572132675405b08d6767e6ff8f56665544e410",
   "operator": null
  },
  {
-  "endpoint": "https://broken-cam-ports-foreign.trycloudflare.com",
-  "node": "2fa996d22559ba904e200419d1554265b0fc1a2b65bcbcf15cfcc211f8b50842",
+  "endpoint": "https://mseat5.testnet.bitcoinarena.io",
+  "node": "965da6c8b0b86dc2594e5ca76dd7f92329a53cafd4b43167b31f6f13394004ff",
+  "operator": null
+ },
+ {
+  "endpoint": "https://mseat6.testnet.bitcoinarena.io",
+  "node": "58bc28e89cce04178f7147bf502ea61d06b07b702935150dd6a8616009893518",
+  "operator": null
+ },
+ {
+  "endpoint": "https://mseat7.testnet.bitcoinarena.io",
+  "node": "d5faf2946cc032c329438131c3266e9c5fe6c2ecee5df853c3a854265ad7022a",
   "operator": null
  }
 ]);
@@ -53425,12 +53329,18 @@ async function fetchSeason({ nodes, game, days, title = null, viewer = [], fetch
 
 
 
+
 /** How long one seat is waited for, for its definitions or a player's awards: the board is drawn already, so not long. */
 const BADGES_ANSWER_MS = 8000;
 /** How many badge requests run at once: a board of 100 rows fills in a few at a time, never in one burst of 100. */
 const BADGES_AT_ONCE = 4;
 /** Icons drawn after one name at most: the catalogue has four, and a phone row has room for few more. */
 const BADGES_SHOWN = 5;
+// A BADGE ANSWER IS READ UP TO A BOUND (kanban #4722, audit a20 c1-page-nostr-3): GET /badge-definitions and GET /badges?player= were read with a
+// bare r.json(), so one seat streaming a padded (or gzip-bombed) answer had the tab pull and parse all of it, once per seat and once per player
+// row. The catalogue's four definitions and one player's awards are a few KB; an answer past 1 MiB is dropped once past it and is that seat's
+// failure (no badge seat, or no awards from it).
+const BADGES_ANSWER_BYTES_MAX = 1024 * 1024;
 
 // A BADGE'S d, as the protocol catalogue writes it (badges.js D): lowercase letters, digits and dashes, so it is a safe
 // part of a path (/badge-image/<d>.svg) and of a class name. A d that is not one is no badge here.
@@ -53460,6 +53370,16 @@ const BADGE_GLYPHS = Object.freeze({
   'arena-season-top-3': Object.freeze({ colour: '#b06cff', mark: '3' }),
 });
 const BADGE_GLYPH_OTHER = Object.freeze({ colour: '#8a96a8', mark: '•' });
+/**
+ * THE CATALOGUE'S OWN WORDS for each of its badges (arena-protocol badges.js BADGES, kept equal by test/audit-4764.test.js). A catalogue
+ * badge is always shown under these, never under a seat's: see mergeBadgeAwards (kanban #4764).
+ */
+const BADGE_WORDS = Object.freeze({
+  'arena-first-win': Object.freeze({ name: 'First win', description: 'Won a staked round of a game for the first time.' }),
+  'arena-five-rounds': Object.freeze({ name: 'Five rounds', description: 'Played five staked rounds of a game.' }),
+  'arena-perfect-run': Object.freeze({ name: 'Perfect run', description: 'Delivered a staked Tick Tock, Next Block run scoring 1000 points or more.' }),
+  'arena-season-top-3': Object.freeze({ name: 'Leaderboard top 3', description: 'Finished first, second or third on a game\'s weekly leaderboard (Monday to Monday, UTC).' }),
+});
 // THE ORDER ICONS STAND IN: the catalogue's, then any other badge by its d - the same order on every row and every draw
 const BADGE_ORDER = Object.keys(BADGE_GLYPHS);
 
@@ -53516,7 +53436,7 @@ function mergeBadgeAwards(answers, { player, game, voiceOf = null } = {}) {
   const kept = new Map();                        // `${d}\n${scope}` -> d
   const named = new Map();                       // `${d}\n${scope}` -> { d, seats: Set } (kanban #3849: awards that need agreement)
   const defsOf = [];                             // [{ seat, r }] every on-seat's definitions, in board order (kanban #4105)
-  const keptBy = new Map();                      // `${d}\n${scope}` -> the seat whose word kept a round badge
+  const keptBy = new Map();                      // `${d}\n${scope}` -> every seat that sent a kept round badge (kanban #4764: not only the first)
   const answered = new Set();                    // the badge seats that answered for this player
   for (const { seat, answer } of Array.isArray(answers) ? answers : []) {
     if (!answer || typeof answer !== 'object' || answer.on !== true) continue;
@@ -53536,7 +53456,7 @@ function mergeBadgeAwards(answers, { player, game, voiceOf = null } = {}) {
       // AN AWARD TO SOMEBODY ELSE is not this player's, whatever row it was asked for: a sent event names its player
       if (a.event && Array.isArray(a.event.tags) && !a.event.tags.some((t) => Array.isArray(t) && t[0] === 'p' && t[1] === who)) continue;
       const k = `${a.d}\n${a.scope}`;
-      if (BADGE_ROUND_DS.has(a.d) && a.scope === game) { if (!kept.has(k)) { kept.set(k, a.d); keptBy.set(k, from); } continue; }
+      if (BADGE_ROUND_DS.has(a.d) && a.scope === game) { if (!kept.has(k)) { kept.set(k, a.d); keptBy.set(k, new Set()); } keptBy.get(k).add(from); continue; }
       if (!named.has(k)) named.set(k, { d: a.d, seats: new Set() });
       named.get(k).seats.add(from);
     }
@@ -53577,19 +53497,31 @@ function mergeBadgeAwards(answers, { player, game, voiceOf = null } = {}) {
   const need = Math.max(1, Math.min(BADGES_AGREE, Math.floor(answeredBy.size / 2) + 1));
   const awarders = new Map();                    // d -> the seats whose award of it was kept
   const awardedBy = (d, seat) => { if (!awarders.has(d)) awarders.set(d, new Set()); awarders.get(d).add(seat); };
-  for (const [k, seat] of keptBy) awardedBy(kept.get(k), seat);
+  for (const [k, seats] of keptBy) for (const seat of seats) awardedBy(kept.get(k), seat);
   for (const [k, { d, seats }] of named) if (hostsNaming(seats).length >= need && !kept.has(k)) { kept.set(k, d); for (const seat of seats) awardedBy(d, seat); }
   // A BADGE'S WORDS AND IMAGE FROM A SEAT THAT AWARDED IT (kanban #4105, audit #1489 r60-nostr-2): the first on-seat in board order that
   // defined a d named it, awards or none - a seat with none renamed the honest seat's 'First win' on every row (a phishing name, its icon).
   // Now only a seat whose award of that d was kept defines it here; with none, the d itself
+  // A CATALOGUE BADGE IS SHOWN IN THE CATALOGUE'S WORDS (kanban #4764, audit wf20 c1-page-nostr-2, bypass of #4105): a round badge is kept
+  // on one seat's word and keptBy is the first seat in board order that sent it, so a seat #4105 shut out added one award of the same d and
+  // was the awarder again: the honest seat's real 'First win' was shown on every row under its pay-me name and tooltip, icon from its host.
+  // A catalogue d now always has the catalogue's own name and description (BADGE_WORDS; no definition: those too, the glyph), and its
+  // icon comes only from an awarding seat whose definition names it as the catalogue does - and, once any answering seat proves a census
+  // key, only from a proven one (#4634, #4661). Seat-supplied words remain only for badges outside the catalogue, which need BADGES_AGREE
   const defs = new Map();
-  for (const { seat, r } of defsOf) if (!defs.has(r.d) && awarders.has(r.d) && awarders.get(r.d).has(seat)) defs.set(r.d, { ...r, seat });
+  for (const { seat, r } of defsOf) {
+    if (defs.has(r.d) || !awarders.has(r.d) || !awarders.get(r.d).has(seat)) continue;
+    const cat = BADGE_WORDS[r.d];
+    if (cat && (r.name !== cat.name || !counts(seat))) continue;
+    defs.set(r.d, cat ? { ...r, name: cat.name, description: cat.description, seat } : { ...r, seat });
+  }
   const byD = new Map();
   for (const d of kept.values()) byD.set(d, (byD.get(d) || 0) + 1);
   const rank = (d) => { const i = BADGE_ORDER.indexOf(d); return i < 0 ? BADGE_ORDER.length : i; };
   const ds = [...byD.keys()].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
   const badges = ds.slice(0, BADGES_SHOWN).map((d) => {
-    const def = defs.get(d) || { d, name: d, description: '', image: false, seat: '' };
+    const cat = BADGE_WORDS[d];                  // kanban #4764
+    const def = defs.get(d) || { d, name: cat ? cat.name : d, description: cat ? cat.description : '', image: false, seat: '' };
     const count = byD.get(d);
     const image = def.image && /^https?:\/\//.test(def.seat) ? def.seat + badgeImagePath(d) : null;
     return { d, name: def.name, description: def.description, count, image, glyph: badgeGlyph(d), title: badgeTitle({ name: def.name, description: def.description, count }) };
@@ -53632,7 +53564,7 @@ function badgeBook({ nodes = [], game, fetch, via = (u) => u, timeout, answerMs 
     const signal = timeout ? timeout(answerMs) : undefined;
     const r = await fetch(via(url), { cache: 'no-store', signal });
     if (!r || !r.ok) throw new Error(`answered ${r ? r.status : 'nothing'}`);
-    return r.json();
+    return readJsonUpTo(r, BADGES_ANSWER_BYTES_MAX);   // kanban #4722
   };
   // THE BADGE SEATS, found once: every seat of the board asked for its definitions at the same time, the ones `on: true`
   // kept in the board's order. A seat that fails is no badge seat for this board's life - it is asked again on the next.
@@ -55114,9 +55046,12 @@ const CONFIRM_FIELDS = Object.freeze({
  * the order's whole commitment, which is what it stakes (order-book.js: "its whole commitment, fees included"). Rounded up.
  */
 function confirmOrderMost({ size, price, feeBps = 100 }) {
+  // kanban #4767: the book takes its fee OFF the stake (order-book.js orderNetMsat: stake - floor(stake * fee)), so the stake is the cost
+  // grossed up, ceil(cost / (1 - fee)) - cost + cost * fee left the net short (1 share of 1,000 at 1 %, ~10 shares of 1,000 at 10 %)
+  if (!(Number.isInteger(feeBps) && feeBps >= 0 && feeBps < 10000)) throw new Error('a market fee is a whole number of basis points below 100 %');
   const costMsat = (BigInt(size) * 1000n * BigInt(price) + BigInt(CONFIRM_PRICE_SCALE) - 1n) / BigInt(CONFIRM_PRICE_SCALE);
-  const feeMsat = (costMsat * BigInt(feeBps) + 9999n) / 10000n;
-  return Number((costMsat + feeMsat + 999n) / 1000n);
+  const stakeMsat = (costMsat * 10000n + BigInt(9999 - feeBps)) / BigInt(10000 - feeBps);
+  return Number((stakeMsat + 999n) / 1000n);
 }
 
 /** What a request may cost the wallet, in sat: a stake's stake, an order's most; a top-up costs nothing here (it adds). */
