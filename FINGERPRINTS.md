@@ -6,7 +6,7 @@ never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6
 ```
 fb0988948d63e52feaa21605f761ee307ee2d429ddc9626c47bc0b5af238ce5e  login.html
 2446e8f40645d673007740d2669a56ec34caa85c5202612b84b9fe00edbce050  index.html
-ef80c447292ccef06a1a98e9c57582df0aa58f199d83c50a7b7a1d811f5b8ecb  arena-client.js
+ab063299b19cd0d22d44c28b915062ce05c278b46a2560a17b5e104e6a57a98f  arena-client.js
 ```
 
-Published 2026-12-13T16:09:42Z: Use this server button at the right of the long node list too
+Published 2026-12-13T16:15:46Z: page files of the seats' release f7abff687 again, login page kept as published
