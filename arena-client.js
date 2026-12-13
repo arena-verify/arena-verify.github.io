@@ -17550,6 +17550,7 @@ async function agreedChain(providers, { least = 2, timeoutMs = 10000, ask, ancho
     const forked = [];
     const splits = [];
     const lags = [];
+    const denied = [];   // kanban #4628: how many of the most-work chain's blocks each forking source still holds
     let firstFork = null;
     for (const a of good) {
       // ANSWERS ABOUT DIFFERENT PARTS OF THE CHAIN used to be told apart from a
@@ -17581,6 +17582,7 @@ async function agreedChain(providers, { least = 2, timeoutMs = 10000, ask, ancho
           + `${stray} is not in the one with the most work`;
         if (!firstFork) firstFork = why;
         forked.push({ at: a.at, why });
+        denied.push(shared === undefined ? 0 : shared + 1);
         continue;
       }
       splits.push(shared + 1);
@@ -17597,11 +17599,20 @@ async function agreedChain(providers, { least = 2, timeoutMs = 10000, ask, ancho
     // it. Two sources split at the tip still stop at the last block both hold; one splitting source among three that agree on
     // the whole chain cuts nothing.
     // (a split source holds the most-work chain's first `s` blocks; at a length L it disagrees when s < L)
+    // A BLOCK AN ANSWERING SOURCE DOES NOT HOLD NEEDS A MAJORITY OF THE SOURCES ASKED (kanban #4628, audit #4535 wf20-d0-collusion-client-1):
+    // #4312's majority counted only the sources that answered, so with one honest seat of the four silent (a restart the attacker times, an
+    // update, load) two colluders were 2 of 3: they held every block, the one honest answer counted as lag, and their free-mined headers were
+    // the agreed tip again. A block every answering source holds still needs only `need` (two must agree, two may be slow); a block some
+    // answering source stops below, splits off or forks from now needs more than half of all sources asked - silence is never a vote for it.
+    const needAsked = Math.max(need, Math.floor(providers.length / 2) + 1);
     const held = [...splits, ...lags];
-    for (const at of [best.hashes.length, ...held.sort((x, y) => y - x)]) {
+    const short = [...held, ...denied];
+    for (const at of [best.hashes.length, ...[...held, ...denied].sort((x, y) => y - x)]) {
       cut = at;
-      if (agree - held.filter((s) => s < at).length >= need) break;
+      const holders = good.length - short.filter((s) => s < at).length;
+      if (agree - held.filter((s) => s < at).length >= need && (holders === good.length || holders >= needAsked)) break;
     }
+    if (cut === 0) return { ok: false, why: firstFork || 'no block of the chain with the most work is held by enough of the sources asked' };
     // ONE BLOCK OF LAG STILL PASSES (kanban #1908): a source one block behind is every day, and with two sources the chain would
     // otherwise always stop a block short. Only past blocks no agreeing source contradicts (no tip split at or below the cut), at
     // most TIP_LAG_BLOCKS, and each no easier to mine than the easiest block the sources agree on - free headers do not pass.
@@ -53273,6 +53284,11 @@ async function fetchSeasonSnapshot({ url, game, days, title = null, viewer = [],
  */
 /** How long the season race waits past its first answer for the seats it asked, to confirm each row's key (kanban #3308). */
 const SEASON_CONFIRM_MS = 1500;
+// THREE SEATS, AS THE SEASON ITSELF (kanban #4639, audit wf20 c0-collusion-nostr-1): a row's key was confirmed once TWO seats named it, while
+// the season counts a round only when 3 seats agree - two colluding fast seats answered at once with their own key under the leader's name,
+// the honest seats (22-50 s for a cold network season) were past the 1.5 s window, and every zap to the leader paid the colluders. A key now
+// needs the season's agreement of three seats; a row with fewer is keyUnconfirmed (no zap)
+const SEASON_CONFIRM_SEATS = 3;
 /** The first view, each row's key the one most answering seats give under its name (kanban #3308); unconfirmed rows marked. */
 // ONE SEAT, ONE CONFIRMATION (kanban #3589, audit client-a7-2-2): the views were counted per answering URL, so two paths of one box
 // (https://liar.example/a and /b) were the "second seat" #3308 waits for, and confirmed the box's own key under the leader's name. `seatOf(view)`
@@ -53302,7 +53318,7 @@ function confirmRows(views, seatOf = (v) => v.seat) {
     for (const said of bySeat.values()) if (said.size === 1) { const p = [...said][0]; count.set(p, (count.get(p) || 0) + 1); }
     const ranked = [...count].sort((a, b) => b[1] - a[1]);
     const top = ranked[0];
-    if (top && top[1] >= 2 && (ranked.length === 1 || top[1] > ranked[1][1])) return top[0] === r.player ? r : { ...r, player: top[0] };
+    if (top && top[1] >= SEASON_CONFIRM_SEATS && (ranked.length === 1 || top[1] > ranked[1][1])) return top[0] === r.player ? r : { ...r, player: top[0] };
     return { ...r, keyUnconfirmed: true };
   });
   return { ...first, rows };
@@ -53326,7 +53342,7 @@ async function fetchSeason({ nodes, game, days, title = null, viewer = [], fetch
   };
   // A ROW'S KEY IS NOT ONE SEAT'S WORD (kanban #3308, audit client-a5-2-1): the first seat to answer decided which key a zap to a named leader paid -
   // a fast seat put its own key under "Satoshi" and every zap's e-cash went to it. The race now waits up to SEASON_CONFIRM_MS past the first
-  // answer for the others it asked; a row's key is the one most of the answering seats give under its name (two at least), and a row whose key
+  // answer for the others it asked; a row's key is the one most of the answering seats give under its name (three at least, #4639), and a row whose key
   // no second seat confirms is marked keyUnconfirmed (the page takes no zap to it)
   // (kanban #3589) which seat each URL is, found beside the race: the URLs of one host are one seat unless each proves a seat key
   // ONLY A PROVEN SEAT CONFIRMS (kanban #4785, audit wf20 c2-page-nostr-1): the proofs were asked only where a host had several URLs, and a URL
@@ -53348,12 +53364,23 @@ async function fetchSeason({ nodes, game, days, title = null, viewer = [], fetch
   };
   const confirmed = async (views) => confirmRows(views, await seatOfUrl());
   seatOfUrl().catch(() => {});   // started with the race, so it is ready when the first answers are
+  // (kanban #4639) LISTENING ON UNTIL CONFIRMED: SEASON_CONFIRM_MS past the first answer the race ends only when every row's key is confirmed;
+  // with a row still unconfirmed it keeps counting each later answer of the seats it asked, and ends when all rows are confirmed, when every
+  // seat asked has answered or failed, or `answerMs` past the race's start (bounded) - then with the unconfirmed rows marked (no zap)
   const raced = (batch) => new Promise((resolve, reject) => {
-    const views = []; let left = batch.length, timer = null, over = false;
-    const finish = () => { if (over) return; over = true; if (timer) clearTimeout(timer); if (!views.length) reject(new Error('none')); else confirmed(views).then(resolve, reject); };
-    for (const seat of batch) ask(seat).then((v) => { if (over) return; views.push(v); if (!timer) timer = setTimeout(finish, SEASON_CONFIRM_MS); },
+    const views = []; let left = batch.length, timer = null, over = false, waiting = false, checking = Promise.resolve();
+    const deadline = setTimeout(() => finish(), answerMs + SEASON_CONFIRM_MS);
+    const finish = () => { if (over) return; over = true; clearTimeout(deadline); if (timer) clearTimeout(timer); if (!views.length) reject(new Error('none')); else confirmed(views.slice()).then(resolve, reject); };
+    const check = () => { checking = checking.then(async () => {
+      if (over) return;
+      const out = await confirmed(views.slice());
+      if (over) return;
+      if (!out || !Array.isArray(out.rows) || out.rows.every((r) => !r.keyUnconfirmed)) { over = true; clearTimeout(deadline); resolve(out); return; }
+      waiting = true;
+    }).catch(() => { waiting = true; }); return checking; };
+    for (const seat of batch) ask(seat).then((v) => { if (over) return; views.push(v); if (!timer) timer = setTimeout(check, SEASON_CONFIRM_MS); else if (waiting) check(); },
       (e) => { tried.push({ seat, why: e && e.message ? e.message : String(e) }); })
-      .finally(() => { if (--left === 0) finish(); });
+      .finally(() => { if (--left === 0) checking.then(finish); });
   });
   // A FEW AT ONCE (kanban #941): the first that answers, so one slow seat costs nothing; the rest one by one as before
   const front = seats.slice(0, race > 1 ? race : 0);
@@ -53395,6 +53422,8 @@ async function fetchSeason({ nodes, game, days, title = null, viewer = [], fetch
 //
 // DETERMINISTIC AND WITHOUT A DOM: the same answers give the same icons and words, so a test and the page agree. The network
 // is reached only through the fetch handed in.
+
+
 
 /** How long one seat is waited for, for its definitions or a player's awards: the board is drawn already, so not long. */
 const BADGES_ANSWER_MS = 8000;
@@ -53479,9 +53508,10 @@ function readBadgeDefinition(def) {
  * its `p` tag. Each (d, scope) once, the first seat's - a catalogue round badge scoped to the game on one seat's word, any
  * other award only when BADGES_AGREE of the answering badge seats (or more than half, when fewer answered) name it (kanban #3849, #4167). Answers `{ player, count, badges }`: `count` the awards kept, and
  * `badges` one entry per d - `{ d, name, description, count, image, glyph, title }`, `image` the defining seat's
- * /badge-image URL (unrouted) or null - in the catalogue's order, at most BADGES_SHOWN.
+ * /badge-image URL (unrouted) or null - in the catalogue's order, at most BADGES_SHOWN. `voiceOf(url)`: the seat a URL proved itself to be
+ * (badgeBook's census proofs, kanban #4634), or null - an unproven URL is its host's voice.
  */
-function mergeBadgeAwards(answers, { player, game } = {}) {
+function mergeBadgeAwards(answers, { player, game, voiceOf = null } = {}) {
   const who = String(player || '').toLowerCase();
   const kept = new Map();                        // `${d}\n${scope}` -> d
   const named = new Map();                       // `${d}\n${scope}` -> { d, seats: Set } (kanban #3849: awards that need agreement)
@@ -53518,11 +53548,30 @@ function mergeBadgeAwards(answers, { player, game } = {}) {
   // listed under two paths of its host was two voices and two colluders carried 40 'Season top 3' awards past the agreement. The addresses
   // of one host settle among themselves (a host names an award when more than half of its answering addresses do - the live seats share one
   // tunnel host and differ by path), and each host is one voice
-  const hostOf = (u) => { try { const x = new URL(u); return x.host.toLowerCase(); } catch { return u; } };
+  // A PROVEN SEAT IS ITS OWN VOICE (kanban #4634, audit wf20 c0-pat-nostr-2, the gap #4319 reopened in #4167): the live badge seats 1 and 7
+  // share one tunnel host, so both honest seats were ONE voice, and one outside seat answering on:true with no awards at one address of its own
+  // made need 2 - the honest week hidden on every row. A URL that proves a key of the checked census (badgeBook's `keys` and `verify`, the
+  // season board's #3589 proofs) is that key's voice, whatever host it sits behind; an unproven URL is still its host's one voice (#4319)
+  // ONE BOX, ONE VOICE WHATEVER ITS PORTS OR NAMES (kanban #4661, audit wf20 c0-pat-nostr-1, bypass of #4319): the host was URL.host, port and
+  // all, so one box at https://evil.example and https://evil.example:8443 was two voices next to the honest seats' one tunnel host and alone
+  // carried 40 made-up 'Season top 3' awards. An unproven URL is now its host NAME's voice (no port); and a box under several names (its
+  // Funnel name and its tunnel) no URL can unmask, so once any answering URL proves a census key, unproven URLs carry no voice at all here
+  const provenOf = (u) => {
+    let v = null;
+    try { v = typeof voiceOf === 'function' ? voiceOf(u) : null; } catch { v = null; }
+    return typeof v === 'string' && v ? v : null;
+  };
+  const hostOf = (u) => {
+    const v = provenOf(u);
+    if (v) return `seat ${v}`;
+    try { const x = new URL(u); return `host ${x.hostname.toLowerCase().replace(/\.+$/, '')}`; } catch { return `host ${u}`; }
+  };
+  const anyProven = [...answered].some((u) => provenOf(u) !== null);
+  const counts = (u) => !anyProven || provenOf(u) !== null;           // kanban #4661
   const answeredBy = new Map();                  // host -> its answering addresses
-  for (const u of answered) { const h = hostOf(u); answeredBy.set(h, (answeredBy.get(h) || 0) + 1); }
+  for (const u of answered) { if (!counts(u)) continue; const h = hostOf(u); answeredBy.set(h, (answeredBy.get(h) || 0) + 1); }
   const hostsNaming = (seats) => {
-    const by = new Map(); for (const u of seats) { const h = hostOf(u); by.set(h, (by.get(h) || 0) + 1); }
+    const by = new Map(); for (const u of seats) { if (!counts(u)) continue; const h = hostOf(u); by.set(h, (by.get(h) || 0) + 1); }
     return [...by].filter(([h, n]) => n > (answeredBy.get(h) || 0) / 2).map(([h]) => h);
   };
   const need = Math.max(1, Math.min(BADGES_AGREE, Math.floor(answeredBy.size / 2) + 1));
@@ -53569,7 +53618,10 @@ function yourBadgesLine(merged) {
  * Answers `{ want(player), get(player), close(), seats(), asked }`: want() queues a player once (a second want is nothing),
  * get() is its merge or null while it is not in, seats() the badge seats once known, `asked` the requests made so far.
  */
-function badgeBook({ nodes = [], game, fetch, via = (u) => u, timeout, answerMs = BADGES_ANSWER_MS, atOnce = BADGES_AT_ONCE, onBadges = () => {} } = {}) {
+// `keys`: the network's seat keys (hex; or a function answering them, the page's ARENA_CENSUS_KEYS) and `verify` (BIP-340): seats behind one
+// host count as separate voices in the agreement only when each proves one of them (kanban #4634); without them each host is one voice
+function badgeBook({ nodes = [], game, fetch, via = (u) => u, timeout, answerMs = BADGES_ANSWER_MS, atOnce = BADGES_AT_ONCE, onBadges = () => {},
+  keys = null, verify = null } = {}) {
   const list = [...new Set((Array.isArray(nodes) ? nodes : []).map((n) => String(n || '').replace(/\/+$/, '')).filter((n) => /^https?:\/\//.test(n)))];
   const got = new Map();                         // player -> merge, or null while asked
   const queue = [];
@@ -53592,14 +53644,29 @@ function badgeBook({ nodes = [], game, fetch, via = (u) => u, timeout, answerMs 
     })).then((xs) => (known = xs.filter(Boolean)));
     return onSeats;
   };
+  // WHICH SEAT EACH URL IS (kanban #4634), found once beside the badge seats: a URL that proves a census key is that key's voice; every
+  // other URL (no proof, a key outside the census, no keys or verify given, a failed check) null - its host's voice, as before
+  const proving = typeof verify === 'function' && keys !== null && keys !== undefined;
+  let voices = null;
+  const voicesOf = () => {
+    if (!voices) voices = (async () => {
+      if (!proving || closed) return null;
+      const ks = typeof keys === 'function' ? await keys() : keys;
+      const groups = await seatsOf(list, { keys: Array.isArray(ks) ? ks : [], verify, fetcher: (u, o) => fetch(via(u), o), ms: answerMs });
+      const bySource = new Map();
+      for (const g of groups) for (const u of g.urls) if (g.key) bySource.set(sourceKey(u) || u, `key:${g.key}`);
+      return (u) => bySource.get(sourceKey(String(u)) || String(u)) || null;
+    })().catch(() => null);
+    return voices;
+  };
   const run = async (player) => {
-    const seats = await badgeSeats();
+    const [seats, voiceOf] = await Promise.all([badgeSeats(), voicesOf()]);
     const answers = await Promise.all(seats.map(async (seat) => {
       if (closed) return { seat, answer: null };
       asked.badges++;
       try { return { seat, answer: await ask(seat + badgesPath(player)) }; } catch { return { seat, answer: null }; }
     }));
-    const merged = mergeBadgeAwards(answers, { player, game });
+    const merged = mergeBadgeAwards(answers, { player, game, voiceOf });
     got.set(player, merged);
     if (!closed) onBadges(player, merged);
   };
@@ -54556,21 +54623,27 @@ const handoffWithin = (p, ms, why) => { let t; return Promise.race([p, new Promi
 /**
  * IS THIS HOSTER READY (§25B.5): GET <origin>/hosting/ready?round=&nonce= within `ms` (2 s), the answer signed (arena-protocol checkHostingReady)
  * by the drawn key `node`, for this round and nonce, for one of `clients` (the manifest's client hashes; the first if none given). { ok, client }
- * or { ok: false, why }. Rate-limited per origin and round (HANDOFF_ASKS_PER_MIN, one at a time, a failure kept HANDOFF_FAIL_KEEP_MS).
+ * or { ok: false, why }. Rate-limited per origin and round (HANDOFF_ASKS_PER_MIN); per node key asked for, one at a time and a failure kept
+ * HANDOFF_FAIL_KEEP_MS (kanban #4602).
  */
 async function handoffReadyAt(origin, { round, node, clients = [], verify, fetcher = fetch, ms = HANDOFF_PROBE_MS, nowMs = Date.now() } = {}) {
   const o = hostingOriginOf(origin);
   if (!o.origin) return { ok: false, why: `that address cannot host: ${o.why}` };
   const rid = handoffHex(round, 32), key = handoffHex(node, 32);
   if (!rid || !key) return { ok: false, why: 'a ready ask names the round and the drawn node key' };
+  // kanban #4602: the ask rate stays per origin and round (no storm), but the ask in flight and a kept failure are per origin, round AND the
+  // node key asked for - a hostile seat that names an honest seat's address gets a failure there (signed by another key) that must not stand
+  // against the honest seat's own ask ("a key whose claimed origin proves another key takes nothing from that key", #3977)
   const k = `${o.origin} ${rid}`;
-  let s = HANDOFF_ASKED.get(k);
-  if (!s) { if (HANDOFF_ASKED.size >= HANDOFF_ASKED_MAX) HANDOFF_ASKED.delete(HANDOFF_ASKED.keys().next().value); s = { times: [], failed: null, busy: null }; HANDOFF_ASKED.set(k, s); }
+  let r = HANDOFF_ASKED.get(k);
+  if (!r) { if (HANDOFF_ASKED.size >= HANDOFF_ASKED_MAX) HANDOFF_ASKED.delete(HANDOFF_ASKED.keys().next().value); r = { times: [], perNode: new Map() }; HANDOFF_ASKED.set(k, r); }
+  let s = r.perNode.get(key);
+  if (!s) { if (r.perNode.size >= HANDOFF_ASKED_MAX) r.perNode.delete(r.perNode.keys().next().value); s = { failed: null, busy: null }; r.perNode.set(key, s); }
   if (s.busy) return s.busy;
   if (s.failed && nowMs - s.failed.atMs < HANDOFF_FAIL_KEEP_MS) return { ok: false, why: `${s.failed.why} (asked ${Math.round((nowMs - s.failed.atMs) / 1000)} s ago, not asked again yet)` };
-  s.times = s.times.filter((t) => nowMs - t < 60000);
-  if (s.times.length >= HANDOFF_ASKS_PER_MIN) return { ok: false, why: `asked ${s.times.length} times this minute: not asked again yet` };
-  s.times.push(nowMs);
+  r.times = r.times.filter((t) => nowMs - t < 60000);
+  if (r.times.length >= HANDOFF_ASKS_PER_MIN) return { ok: false, why: `asked ${r.times.length} times this minute: not asked again yet` };
+  r.times.push(nowMs);
   const want = (clients || []).map((c) => handoffHex(c, 32)).filter(Boolean);
   s.busy = (async () => {
     const nonce = handoffNonce();
