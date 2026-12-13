@@ -6,7 +6,7 @@ never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6
 ```
 82b2ef6c373342d411517336dc22d3a92dc934f8e5526efb0804a3646c67b715  login.html
 2446e8f40645d673007740d2669a56ec34caa85c5202612b84b9fe00edbce050  index.html
-ca4040fcb995b43b73c26d50da0d9b457e6a233a0c227d83868fde823daa1964  arena-client.js
+ef80c447292ccef06a1a98e9c57582df0aa58f199d83c50a7b7a1d811f5b8ecb  arena-client.js
 ```
 
-Published 2026-12-13T12:51:03Z: info signs are buttons (iPhone), password wording (kanban #4531)
+Published 2026-12-13T15:27:34Z: page files of 683ccdf00 - the release most seats run now (kanban #4885)
