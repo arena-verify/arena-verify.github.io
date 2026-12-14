@@ -9,9 +9,9 @@
        The fragment never reaches the node (it is not sent) and is dropped from the address at once; once the guard says it serves only the
        signed files, the seed is kept for this tab and the node list for the lobby, and the page moves on to the lobby, through the guard.
      It loads nothing but the guard. -->
-<html lang="en"><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-+NY5rnkbRvcgIwfBIMCacvsmEibDoeysVi4FkW4SCTE=' 'sha256-C+uzU8Qq/TqtGWQKx6riyP/JTJihMLSecunmdyYeUUo=' 'sha256-CCkgkMiQkYSiTw1BKH4mlXXT+fWmXKSJTVdD9glvlGY=' 'sha256-HZncZBh+HDnPK8gMqv42AGorKl/yS/FQXJNW6Di2M/I=' 'sha256-PCzhjDaOwQ+Hfxd8SBW77rJT5MO+fbgwGmfXiwkWRBo=' 'sha256-Zy2dGbzmJdj6/GtV6anjDkN8nMlPqpy0lyVcykLwnJk=' 'sha256-bueNyzoXKLdJEw9wXweNyLHi7Gv9l+89VxzPKO5ashE=' 'sha256-cCkA63Fc86SBFs9e23iLRcytNGILeNYbLiui8hU+e80=' 'sha256-uYmCtcDgtVTsl737fD9/3/nj2rnWeEI2P6Knb0f2x14='; style-src 'self' 'sha256-617Fmj+UyFdi/oQ1Bxlh4gHhm8t9MWp77+6CTn4KIFg=' 'sha256-FmyVQTECN1f+We5JkgKDSfgC66j9+B1rnVQ6gbMBb4A=' 'sha256-PhciDwvYU6+ltAwFh5P86ffxhnZKTxAb/462+fu8Zjc=' 'sha256-UimbU7h2vMZ2QIBJLUSRWUFQ+QUb1UwgKyBFXXmByno=' 'sha256-cMYz6XRkXwW6+JSfIei6/g+LgrqgE+CxTlsz7cCFJL0=' 'sha256-ggqUTwm3qquQwgUevrgIl6nqNeGIdS4ZPiXK2udeqMY=' 'sha256-hryUSn04iH9n3D4fav7UEJVltP+zpXnXBNH/AvlqcxU=' 'sha256-iHHVerXOx1VLcUtzHmAAIOs2R8/7CLi8sa0OR0n6NbE=' 'sha256-izPhtZlO0Xoyqkrbn9BTl6tYL47nA/FfONEfC+CpzDQ=' 'sha256-m0XN/5Y7WvibZ1UpFHNQ9ALTkXEY7NnGzpOM1leQGkA=' 'sha256-wJVjOr2PVtLTma6r+zFTgNSF9SiVRcIeDrpcdmQNYeM='; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https: wss: data: blob:; worker-src 'self'; manifest-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bitcoin Arena - checking your node</title></head>
-<style>body{margin:0;background:#0b0f1a;color:#e8eaf0;font:16px/1.5 system-ui,sans-serif}div{max-width:560px;margin:40px auto;padding:24px}h1{margin:0 0 8px;color:#f7931a;font-size:22px}a{color:#f7931a}.bad{color:#ff6b5e}</style>
-<body><div><h1>Bitcoin Arena</h1><p id="state">Checking the files of this node…</p></div>
+<html lang="en"><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-3hEPMxxzHgDtP54G/X9GRX4SBSa2tzWUWxNlhpADU/o=' 'sha256-4Ch0vmDBvjwFVHJUAVKIDb6c08L5bYSBL17HMscJDL8=' 'sha256-C+uzU8Qq/TqtGWQKx6riyP/JTJihMLSecunmdyYeUUo=' 'sha256-CCkgkMiQkYSiTw1BKH4mlXXT+fWmXKSJTVdD9glvlGY=' 'sha256-HZncZBh+HDnPK8gMqv42AGorKl/yS/FQXJNW6Di2M/I=' 'sha256-PCzhjDaOwQ+Hfxd8SBW77rJT5MO+fbgwGmfXiwkWRBo=' 'sha256-QAFWv/353OShdl+sHLKEC1re+n+MQYjQQiKOwHm1x5Q=' 'sha256-Zy2dGbzmJdj6/GtV6anjDkN8nMlPqpy0lyVcykLwnJk=' 'sha256-bueNyzoXKLdJEw9wXweNyLHi7Gv9l+89VxzPKO5ashE=' 'sha256-uYmCtcDgtVTsl737fD9/3/nj2rnWeEI2P6Knb0f2x14='; style-src 'self' 'sha256-617Fmj+UyFdi/oQ1Bxlh4gHhm8t9MWp77+6CTn4KIFg=' 'sha256-FmyVQTECN1f+We5JkgKDSfgC66j9+B1rnVQ6gbMBb4A=' 'sha256-Mi/RM5Ot4LmEvm9wQIqmFnKl8q0VgdyIQ655p2wP4DE=' 'sha256-PhciDwvYU6+ltAwFh5P86ffxhnZKTxAb/462+fu8Zjc=' 'sha256-UimbU7h2vMZ2QIBJLUSRWUFQ+QUb1UwgKyBFXXmByno=' 'sha256-cMYz6XRkXwW6+JSfIei6/g+LgrqgE+CxTlsz7cCFJL0=' 'sha256-ggqUTwm3qquQwgUevrgIl6nqNeGIdS4ZPiXK2udeqMY=' 'sha256-iHHVerXOx1VLcUtzHmAAIOs2R8/7CLi8sa0OR0n6NbE=' 'sha256-izPhtZlO0Xoyqkrbn9BTl6tYL47nA/FfONEfC+CpzDQ=' 'sha256-m0XN/5Y7WvibZ1UpFHNQ9ALTkXEY7NnGzpOM1leQGkA=' 'sha256-wm0IYFosRJnxaRFcwgZ3TfmvQqF+z+zoVNqwtjbrB3s='; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https: wss: data: blob:; worker-src 'self'; manifest-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bitcoin Arena - checking your node</title></head>
+<style>body{margin:0;background:#0b0f1a;color:#e8eaf0;font:16px/1.5 system-ui,-apple-system,sans-serif}main{max-width:520px;margin:0 auto;padding:48px 20px}h1{margin:0 0 18px;color:#f7931a;font-size:22px}.bar{height:8px;border-radius:99px;background:#1e2638;overflow:hidden;margin:0 0 12px}.bar i{display:block;height:100%;width:8%;background:linear-gradient(90deg,#f7931a,#ffb347);border-radius:99px;transition:width .4s}#state{margin:0 0 22px;color:#c9cfdb}#state.bad{color:#ff6b6b}.why{background:#121a2b;border:1px solid #253049;border-radius:14px;padding:14px 16px;font-size:14px;color:#aab3c5}.why b{color:#e8eaf0}a{color:#f7931a}</style>
+<body><main><h1>Bitcoin Arena</h1><div class="bar"><i id="bar"></i></div><p id="state">Opening your lobby…</p></main>
 <script>
 // THE LOG OUT OF THIS NODE'S ORIGIN (kanban #4887), one function for the registrar and the lobby's menu: the tab's wallet and the kept list's
 // wallets that came from the login page, the wallet connection and the Nostr login are forgotten here; the wallets' data stays
@@ -30,7 +30,7 @@ window.ARENA_LOGOUT_HERE = () => {
 };
 (() => {
   const up = (m) => { try { if (window.parent !== window) window.parent.postMessage(m, '*'); } catch { /* no parent */ } };
-  const say = (t, bad) => { const el = document.getElementById('state'); if (el) { el.textContent = t; if (bad) el.className = 'bad'; } };
+  const say = (t, bad, pct) => { const el = document.getElementById('state'); if (el) { el.textContent = t; if (bad) el.className = 'bad'; } const b = document.getElementById('bar'); if (b && pct) b.style.width = pct + '%'; if (b && bad) b.style.background = '#ff6b6b'; };
   const hex64 = (s) => /^[0-9a-f]{64}$/.test(String(s || ''));
   // LOG OUT (kanban #4887): the login page sends the player here with #arena-logout=<its own address>; the login this browser keeps for
   // this node is forgotten - the tab's wallet, the wallets taken over from the login page, the wallet connection - and the player goes back.
@@ -50,7 +50,7 @@ window.ARENA_LOGOUT_HERE = () => {
   }
   const back = handover && /^https:\/\/[^/]+\//.test(String(handover.back || '')) ? String(handover.back) : null;
   const stop = (why) => {
-    say('Stopped: ' + why + '. ', true);
+    say('Stopped: ' + why + '. ', true, 100);
     if (back) { const a = document.createElement('a'); a.href = back; a.textContent = 'Back to the login page'; document.getElementById('state').appendChild(a); }
     up({ t: 'arena-sw-refused', why });
   };
@@ -61,9 +61,19 @@ window.ARENA_LOGOUT_HERE = () => {
   const configure = (reg, c) => new Promise((resolve) => {
     const ch = new MessageChannel();
     ch.port1.onmessage = (r) => resolve(r.data || {});
-    reg.active.postMessage({ t: 'arena-sw-config', list: String(c.list), release: String(c.release || ''), bundle: String(c.bundle || ''), selfHash: String(c.selfHash || '') }, [ch.port2]);
+    // kanban #4894: the key of this node (named by the login page, else the verified node list's entry at this origin), the release's
+    // files, the seats evidence goes to and the login page it is handed back to
+    const originOf = (u) => { try { return new URL(String(u).replace(/^wss:/i, 'https:')).origin; } catch { return null; } };
+    const nodes = Array.isArray(c.nodes) ? c.nodes : [];
+    const mine = nodes.find((n) => n && originOf(n.endpoint) === location.origin);
+    const node = hex64(c.node) ? String(c.node) : mine && hex64(mine.node) ? String(mine.node) : '';
+    const seats = nodes.map((n) => n && originOf(n.endpoint)).filter((o) => o && /^https:/.test(o) && o !== location.origin);
+    reg.active.postMessage({ t: 'arena-sw-config', list: String(c.list), release: String(c.release || ''), bundle: String(c.bundle || ''), selfHash: String(c.selfHash || ''),
+      node, releaseId: hex64(c.releaseId) ? String(c.releaseId) : '', sums: typeof c.sums === 'string' ? c.sums : '', sigs: typeof c.sigs === 'string' ? c.sigs : '',
+      back: typeof c.back === 'string' ? c.back : '', seats }, [ch.port2]);
   });
   if (handover) {
+    say('Opening your lobby…', false, 40);
     if (!hex64(handover.seed) || !hex64(handover.selfHash) || typeof handover.list !== 'string') { stop('the login page handed nothing usable'); return; }
     // A GUARD OF AN EARLIER RELEASE IN THIS BROWSER (kanban #4531): it keeps the configuration that named its own bytes, refuses a list
     // naming another guard and refuses to be replaced by bytes it did not name. The configuration is cleared before the register (above),
@@ -73,7 +83,7 @@ window.ARENA_LOGOUT_HERE = () => {
       try { await reg.update(); } catch { /* the one there */ }
       for (let i = 0; i < 8; i++) {
         reg = await navigator.serviceWorker.ready;
-        if (reg.active && !reg.installing && !reg.waiting) { const w = await configure(reg, handover); if (w.t === 'arena-sw-ready' && w.selfHash === handover.selfHash) return w; if (i === 0) say('Updating the guard of this node to its release…'); }
+        if (reg.active && !reg.installing && !reg.waiting) { const w = await configure(reg, handover); if (w.t === 'arena-sw-ready' && w.selfHash === handover.selfHash) return w; if (i === 0) say('Opening your lobby…', false, 60); }
         await new Promise((res) => setTimeout(res, 500));
       }
       return configure(await navigator.serviceWorker.ready, handover);
@@ -98,10 +108,17 @@ window.ARENA_LOGOUT_HERE = () => {
         // and the login page's address is where the lobby's Log out goes back to
         if (typeof handover.nwc === 'string' && /^nostr\+walletconnect:\/\/[0-9a-f]{64}\?/i.test(handover.nwc) && handover.nwc.length <= 1024) localStorage.setItem('arena.nwc', handover.nwc);
         if (back) localStorage.setItem('arena.login.back', back);
+        // kanban #4895: the wallet frame's page and the login page at the trusted origin (the login page's own); kept only when both are of one http(s) origin
+        try { const wf = new URL(String(handover.wallet || '')), lg = new URL(String(handover.login || ''));
+          if (/^https?:$/.test(wf.protocol) && wf.origin === lg.origin) { localStorage.setItem('arena.wallet.frame', wf.href); localStorage.setItem('arena.wallet.login', lg.href);
+            if (/^v1\.[A-Za-z0-9+/=]{40,16000}$/.test(String(handover.walletSealed || ''))) localStorage.setItem('arena.wallet.sealed', handover.walletSealed); } } catch { /* no wallet frame handed over */ }
         // kanban #4888: a wallet the login page just made gets the faucet's start grant in the lobby (asked once; the faucet pays one per account)
         if (handover.welcome === true && !localStorage.getItem('arena.welcome.pending')) localStorage.setItem('arena.welcome.pending', '1');
+        // kanban #4903: a wallet the player signed in to (not one just made) is recovered from each federation on its first open in this browser - joined
+        // empty, it read "0 sat" (measured: an account holding 3,300 sat, signed in from a fresh WebKit and Chrome, 0 sat for 90 s and after a reload)
+        if (handover.welcome !== true) sessionStorage.setItem('arena.player.seed.recover', '1'); else sessionStorage.removeItem('arena.player.seed.recover');
       } catch (e) { stop('this browser keeps nothing for this node (' + ((e && e.message) || e) + ')'); return; }
-      say('Files verified: ' + w.files + ' files of release ' + (w.release || '?') + '. Opening the lobby…');
+      say('Opening your lobby…', false, 100);
       const q = typeof handover.search === 'string' && /^\?[\w=&%.,-]*$/.test(handover.search) ? handover.search : '';
       location.replace('./' + q);
     }, (e) => stop(String((e && e.message) || e)));
