@@ -10,4 +10,4 @@ b4dc15f6cf056db21ca15e78edc80af3e69d3060cc5261b78ed37dcfc0336fb8  arena-client.j
 da43acf726d502212ef864399581cacc3ab583b37ffe33acfa85f646b96689af  wallet.html
 ```
 
-Published 2026-12-14T19:58:05Z: Testnet login page: sign-in stays on top, retries the node check
+Published 2026-12-14T22:08:35Z: Testnet lobby: paid rounds only where the stake can arrive in time
