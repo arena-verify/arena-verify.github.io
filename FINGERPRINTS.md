@@ -9,4 +9,4 @@ never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6
 a5a6929441df18cd4bd0e5ca29d91a7a53db6e677e823452aba5c61f6e8c0011  arena-client.js
 ```
 
-Published 2026-12-14T00:08:22Z: the seats' release c3920895f: game versions pinned to the protocol their clients read, round cards with Join
+Published 2026-12-14T00:40:39Z: the seats' release c3920895f: game versions pinned to the protocol their clients read, round cards with Join
