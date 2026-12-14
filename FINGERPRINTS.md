@@ -9,4 +9,4 @@ never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6
 a5a6929441df18cd4bd0e5ca29d91a7a53db6e677e823452aba5c61f6e8c0011  arena-client.js
 ```
 
-Published 2026-12-14T02:53:13Z: the seats' release 98c6116da: a check-in signs a second seating like any round
+Published 2026-12-14T04:21:22Z: the seats' release 48adcd705: seatings converge on the leading list
