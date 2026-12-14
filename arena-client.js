@@ -6116,7 +6116,9 @@ const hostWord = (vals) => {
 // an opponent's move changed flipped the provisional verdict the page shows before any seat signs. Each seat now gives one
 // vote per entry; an entry's move is the one at least two seats (or every seat, on a one-seat list) name, and more seats than
 // name any other move. A tie, or a move only one seat of several names, leaves the entry undecided here.
-async function revealsOfRound({ roundIdHex, nodes, fetcher = fetch, timeoutMs = H2H_SEAT_MS }) {
+// `committee` (kanban #4842): the round's seats (hex keys, as the page keeps them in its hidden record); with it a move needs so many listed addresses
+// that two of the committee's seats are among them (addressesForShare, #3593). Without one: as before
+async function revealsOfRound({ roundIdHex, nodes, fetcher = fetch, timeoutMs = H2H_SEAT_MS, committee = null }) {
   const { listed, hostOf, hosts } = seatsByHost(nodes);   // kanban #2709: each address once, each host one vote
   const said = new Map();   // host -> Map(entry -> [move per address])
   await Promise.all(listed.map(async (node, ni) => {
@@ -6148,7 +6150,10 @@ async function revealsOfRound({ roundIdHex, nodes, fetcher = fetch, timeoutMs = 
   // TWO ADDRESSES, NOT ONE, ON A ONE-HOST LIST (kanban #3829, audit r40-h2h-1): the live seats sit on one tunnel host, so need was 1 and the host's
   // word was the plurality of the addresses that answered a move - in a protocol-28 round the honest seats serve none before the certified lock set,
   // so one seat of seven serving a made-up opponent move was the agreed move. A move now also needs two listed addresses naming it (one on a one-seat list)
-  const needAddresses = Math.min(2, listed.length);
+  // PATHS OF A BOX THAT IS NO SEAT ARE NOT SEATS (kanban #4842, audit wf20-f0-pat-h2h-1, the way around #4277): addresses are counted per path, so a link
+  // naming the five seats behind one host plus two boxes of three paths each won 2 hosts to 1 and 6 addresses to 5 with no seat at all. With the round's
+  // committee of n seats, at most n listed addresses are seats: a move needs the addresses beyond n plus two (addressesForShare, as #3593 counts them)
+  const needAddresses = Math.max(Math.min(2, listed.length), addressesForShare(listed.length, Array.isArray(committee) ? committee : null, Math.min(2, listed.length)));
   const out = {};
   for (const [entry, m] of votes) {
     const ranked = [...m].sort((a, b) => b[1] - a[1]);
@@ -23169,8 +23174,18 @@ function finalSigFault({ bytes, seenMs }, { roundId, entryId, runId, committee, 
   if (!good) return { x, why: 'the signature does not verify' };
   if (x.signedAtMs < BigInt(finalAfterMs))
     return { x, evidence: true, why: `signed at ${x.signedAtMs}, before the window's final_after ${finalAfterMs}: a seat signed FINAL early` };
-  if (seenMs === null || seenMs === undefined || !withinTolerance(x.signedAtMs, seenMs))
-    return { x, evidence: true, why: `signed at ${x.signedAtMs} and received at ${seenMs}: outside the 5 s tolerance of the receiving seat's clock` };
+  // A LATE DELIVERY IS NOT ITS SIGNER'S FAULT (kanban #4834, audit wf20 f0-outsider-settle-1): GET /final-sig signs FINAL fresh for any
+  // asker, and a stranger who posted that answer to another seat a minute later had it stored and served as evidence against the honest
+  // signer. Evidence is only what the signer alone could have caused: signed before final_after (above) or dated ahead of the receiving
+  // seat's clock by more than the tolerance. One too old - or with no arrival time - still does not count, but is refused without
+  // evidence, since anyone can replay a valid signature late.
+  if (seenMs === null || seenMs === undefined)
+    return { x, why: `signed at ${x.signedAtMs}, with no arrival time: outside the 5 s tolerance of the receiving seat's clock` };
+  if (!withinTolerance(x.signedAtMs, seenMs)) {
+    if (x.signedAtMs > BigInt(seenMs))
+      return { x, evidence: true, why: `signed at ${x.signedAtMs} and received at ${seenMs}: outside the 5 s tolerance of the receiving seat's clock` };
+    return { x, why: `signed at ${x.signedAtMs} and received at ${seenMs}: outside the 5 s tolerance of the receiving seat's clock (too old: no evidence, anyone can deliver a signature late)` };
+  }
   return null;
 }
 
@@ -45065,9 +45080,15 @@ async function giftDonation({ game = null, player = null, recipients, networkSet
   // THE SAME GIFT PAID BEFORE AND ITS RECORD NOT KEPT (kanban #2274): this donor's next press of the same gift (target and amount) hands that
   // record again and pays nothing; any other gift is paid as before. Kept under arena.gift.<donor16>.<to>.<sat> from the payment's answer on.
   const to = player ? 'player:' + toHex(player) : game ? 'app:' + game.gameName : 'network';
-  const keptKey = `${PAID_GIFT_PREFIX}${toHex(donor.pubkey).slice(0, 16)}.${to}.${amt.sat}`;
+  // ONE GAME'S DEVELOPER, ONE KEY (kanban #4790, as #4234 for item purchases): a gift in an app was kept under the game's NAME only, so a
+  // same-name game another developer signed left its paid gift under the genuine game's key - the next gift of that amount in the genuine
+  // game resumed the hostile record and paid nothing. A gift to a game is now kept under app:<dev16>.<gameName>.
+  const dev = !player && game ? toHex(game.gameDevPubkey) : null;
+  const keptKey = `${PAID_GIFT_PREFIX}${toHex(donor.pubkey).slice(0, 16)}.${dev ? `app:${dev.slice(0, 16)}.${game.gameName}` : to}.${amt.sat}`;
   // kanban #3117: also a paid gift kept beside the key (paidRecordPutIf), when another tab's payment held it
-  const found = paidRecordFind(storage, keptKey);
+  // kanban #4790: a gift written before under app:<gameName> is still resumed - only when it names this same developer
+  const legacy = dev ? paidRecordFind(storage, `${PAID_GIFT_PREFIX}${toHex(donor.pubkey).slice(0, 16)}.${to}.${amt.sat}`) : null;
+  const found = paidRecordFind(storage, keptKey) || (legacy && legacy.rec && legacy.rec.gameDevPubkey === dev ? legacy : null);
   const kept = found && found.rec;
   if (kept && kept.submitted) return finishGift({ rec: kept, keptKey: found.key, storage, wallet, federationId, walletOf, wallets, donor, seats, fetch, again: true });
   if (kept) {   // written ahead, the page gone before the federation answered
@@ -45963,9 +45984,23 @@ async function trustedGuardianKeys(federationId, invite, fetcher = wsAskClientCo
   // a federation's keys do not change: once agreed, a later miss keeps them
   if (r.ok || !(e.r && e.r.ok)) e.r = r;
   e.at = now();
+  tgkBound(cache, fid);
   return e.r;
 }
 const TGK_DEFAULT_CACHE = new Map();
+// BOUNDED (kanban #4787): a stranger's proof (PUT /slash) names any made-up federation id, and each one left an entry here (with its book
+// and failed Maps) for the life of the process - a slow drip grew a seat's heap to OOM. At most TGK_CACHE entries: the oldest misses go
+// first (a miss is only a throttle - asked again later), agreed keys only when nothing else is left; an entry being fetched stays.
+const TGK_CACHE = 1024;
+function tgkBound(cache, keep) {
+  if (cache.size <= TGK_CACHE) return;
+  for (const pass of [(x) => !(x.r && x.r.ok), () => true]) {
+    for (const [fid, x] of cache) {
+      if (cache.size <= TGK_CACHE) return;
+      if (fid !== keep && !x.pending && pass(x)) cache.delete(fid);
+    }
+  }
+}
 
 async function tgkFetchKeys(fid, e, fetcher, timeoutMs, now) {
   if (!/^[0-9a-f]{64}$/.test(fid)) return { ok: false, why: 'not a federation id' };
