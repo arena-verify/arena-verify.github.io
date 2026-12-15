@@ -55481,7 +55481,7 @@ async function handoffHosterFetch(path, { handoff, origin, verify, fetcher = fet
 // ------------------------------------------------------------ the confirmation page (§25B.4)
 
 /** The money acts a game may ask the page for during a round: a market order, a second stake, a top-up. */
-const CONFIRM_KINDS = Object.freeze(['order', 'stake', 'topup']);
+const CONFIRM_KINDS = Object.freeze(['order', 'stake', 'topup', 'cancel', 'sell']);
 const CONFIRM_REQUEST = 'arena-confirm-request';
 const CONFIRM_ANSWER = 'arena-confirm-answer';
 const CONFIRM_READY = 'arena-confirm-ready';
@@ -55513,6 +55513,10 @@ const CONFIRM_PRICE_SCALE = 100000;
 //   order - a market order: side (the outcome bought: 0 YES, 1 NO), price (on CONFIRM_PRICE_SCALE), size (shares, one share pays 1 sat), expiry
 //           (ms, 0: until filled or cancelled). The page shows side, price, size and the most that can be lost, and signs on Confirm.
 //   topup - an amount the game asks the player to add; the page's own Deposit.
+//   cancel - (kanban #5126) the cancel of an order this page made in the round: entry (its entry id, 64 hex). Signed with the order's key, which
+//           only this page holds (made from the wallet's seed), on Confirm; the page refuses an entry that is not one of its own orders.
+//   sell  - (kanban #5126) a sell of shares an order of this page holds: entry, side (the outcome sold), price (at least, on CONFIRM_PRICE_SCALE),
+//           size (shares, one pays 1 sat). Signed with the order's key on Confirm; it rests in the book until it fills or the window closes.
 // A field marked optional (`OPTIONAL`) may be left out; when given it must pass its check.
 const OPTIONAL = Symbol('optional');
 const optional = (check) => Object.assign((x) => check(x), { [OPTIONAL]: true });
@@ -55524,6 +55528,8 @@ const CONFIRM_FIELDS = Object.freeze({
   order: { side: (x) => x === 0 || x === 1, price: (x) => Number.isInteger(x) && x >= 1 && x < CONFIRM_PRICE_SCALE, size: confirmPositive,
     expiry: (x) => Number.isSafeInteger(x) && x >= 0 },
   topup: { sats: confirmPositive },
+  cancel: { entry: (x) => !!handoffHex(x, 32) },
+  sell: { entry: (x) => !!handoffHex(x, 32), side: (x) => x === 0 || x === 1, price: (x) => Number.isInteger(x) && x >= 1 && x < CONFIRM_PRICE_SCALE, size: confirmPositive },
 });
 
 /**
@@ -55604,6 +55610,13 @@ function confirmWords(request, { title = 'this game', outcomes = [], feeBps = 10
     return head;
   }
   if (request.kind === 'topup') return `${title} asks you to add ${sat(request.sats)} to your wallet. Nothing is paid without your confirmation.`;
+  // kanban #5126: a cancel and a sell of the player's own order, in the page's words
+  if (request.kind === 'cancel') return `${title} asks to cancel your order ${request.entry.slice(0, 8)} in round ${request.round.slice(0, 8)}. What it has not bought comes back when the market settles.`;
+  if (request.kind === 'sell') {
+    const side = outcomes[request.side] || (request.side === 0 ? 'YES' : 'NO');
+    const price = (request.price / CONFIRM_PRICE_SCALE).toFixed(5).replace(/0+$/, '').replace(/\.$/, '');
+    return `${title} asks to sell ${request.size.toLocaleString('en-US')} ${side} shares of your order ${request.entry.slice(0, 8)} at a price of at least ${price}. It stays in the book until it fills or the window closes; what it sells is paid when the market settles.`;
+  }
   return `${title} asks for something this page does not do.`;
 }
 
@@ -55757,6 +55770,36 @@ function hostedResult({ day = false, run = null, attempt = 0, got = null, headTo
   return { title: 'Your result', lines: [`Score: ${Number.isFinite(sc) ? sc : '-'}.`, ...later], again: true };
 }
 
+// THE GAME IN THE LOBBY'S TAB (kanban #5121, owner ruling #5128 2026-12-15: "Spiel wird in die Lobby eingebettet"; "Keine neuen Tabs fuer
+// Einsaetze"; the client side kanban #5126, PR #285): the lobby opens the hoster's /play/<round> in a full-size frame of its own tab - only for
+// a client that asks its parent (FRAME_FROM: Rock Paper Scissors from v18, Up or Down from v30); an older one keeps the navigation. The framed
+// client sends its stake or order request (§25B.4, the confirmation window's messages, unchanged) to window.parent at once on the tap - the lobby
+// listens before it frames - and takes the answer only from its parent; it goes back with FRAME_BACK { type, v: 1, round, url }, the url the
+// lobby's own ?returned= address.
+const FRAME_BACK = 'arena-hosted-back';
+const FRAME_FROM = Object.freeze({ 'rock-paper-scissors': 18, 'btc-updown-15m': 30 });
+/**
+ * Whether this page opens a round of `game` ({ name, version }: the signed manifest's) in its own frame: a client from FRAME_FROM's version on;
+ * not when switched off, nor inside the login page's frame (the login page opens the round).
+ */
+function frameSpeaks({ off = false, loginFrame = false, game = null } = {}) {
+  if (off || loginFrame || !game) return false;
+  const from = Object.prototype.hasOwnProperty.call(FRAME_FROM, game.name) ? FRAME_FROM[game.name] : null;
+  return from !== null && Number(game.version) >= from;
+}
+/**
+ * The way back from the play frame: only from `win` (the frame's window), from `origin` (its hoster), for `round`, its url this page's own
+ * (`here`: { origin, pathname }) naming ?returned=<round>. -> { search } (the url's query, for this page's address) | null
+ */
+function frameBackOf(event, { win, origin, round, here }) {
+  if (!event || event.source !== win || event.origin !== origin) return null;
+  const d = event.data;
+  if (!d || typeof d !== 'object' || d.type !== FRAME_BACK || d.v !== 1 || d.round !== round || typeof d.url !== 'string') return null;
+  let u; try { u = new URL(d.url); } catch { return null; }
+  if (!here || u.origin !== here.origin || u.pathname !== here.pathname || u.searchParams.get('returned') !== round) return null;
+  return { search: u.search };
+}
+
 // ---- arena-client/src/day-entry.js
 // SPDX-License-Identifier: LicenseRef-Bitcoin-Arena-1.0
 // Copyright (c) 2026 The Bitcoin Arena authors. See LICENSE.
@@ -55900,6 +55943,7 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          HANDOFF_PROBE_MS: HANDOFF_PROBE_MS, HANDOFF_HOSTER_GONE_MS: HANDOFF_HOSTER_GONE_MS, HANDOFF_ASKS_PER_MIN: HANDOFF_ASKS_PER_MIN, HANDOFF_FAIL_KEEP_MS: HANDOFF_FAIL_KEEP_MS, handoffReadyAt: handoffReadyAt, handoffPendingKeep: handoffPendingKeep, handoffPendingOf: handoffPendingOf, handoffPendingDone: handoffPendingDone, handoffMovedLine: handoffMovedLine, handoffWayBack: handoffWayBack, handoffSessionSecret: handoffSessionSecret, handoffSessionPkcs8: handoffSessionPkcs8, HANDOFF_SESSION_TAG: HANDOFF_SESSION_TAG, handoffReturnedVia: handoffReturnedVia, handoffRecordToResume: handoffRecordToResume, handoffRanksOf: handoffRanksOf, handoffFailover: handoffFailover, handoffHosterFetch: handoffHosterFetch, checkHostingReady: checkHostingReady,
          handoffEntersInGame: handoffEntersInGame,
          hostedKinds: hostedKinds, hostedPick: hostedPick, hostedAutoJoin: hostedAutoJoin, hostedPlayLabel: hostedPlayLabel, confirmStakeStarted: confirmStakeStarted, dayRunOf: dayRunOf, hostedResult: hostedResult,
+         FRAME_BACK: FRAME_BACK, FRAME_FROM: FRAME_FROM, frameSpeaks: frameSpeaks, frameBackOf: frameBackOf,
          dayEntryOf: dayEntryOf, dayGameOf: dayGameOf, DAY_JOIN_LEAD_MS: DAY_JOIN_LEAD_MS,
          ecashTransferStep: ecashTransferStep, readEcashTransfer: readEcashTransfer, moveEcashTransfer: moveEcashTransfer, ecashTransferMsatInFlight: ecashTransferMsatInFlight, ecashFaceValue: ecashFaceValue,
          sendKeptEcash: sendKeptEcash, recoverEcashIntent: recoverEcashIntent, receiveKeptEcash: receiveKeptEcash, advanceEcashExchange: advanceEcashExchange, exchangeEcashInto: exchangeEcashInto, resumeEcashExchanges: resumeEcashExchanges,
