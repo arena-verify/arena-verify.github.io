@@ -10,4 +10,4 @@ f4b3e50973b51524e6f4a386d245a845e428de4bd535537f53c57e8e0800645e  arena-client.j
 f5d71ed0759bb2f45ad59c48f74bc6ca36ad43892528b8e3e089357b994343ab  wallet.html
 ```
 
-Published 2026-12-16T03:01:52Z: Testnet page: each game tile plays the version that runs
+Published 2026-12-16T08:47:42Z: Testnet page: a fresh wallet gets a round with time left to enter
