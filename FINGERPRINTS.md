@@ -6,8 +6,8 @@ never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6
 ```
 4ea5a933464aacb6f370d2ca75a8a07335ae1ef983da5e31521420d0c8d915a6  login.html
 2446e8f40645d673007740d2669a56ec34caa85c5202612b84b9fe00edbce050  index.html
-5006fb984ca4505da52c44f8288795e319f46c9e1321a50a7509790fef22a4a7  arena-client.js
+a40ee52d49ab017838eddf79b6a7b7027aca31e025ba1566b2516eb5240c40a4  arena-client.js
 f5d71ed0759bb2f45ad59c48f74bc6ca36ad43892528b8e3e089357b994343ab  wallet.html
 ```
 
-Published 2026-12-16T13:52:05Z: Testnet page: a framed market scrolls
+Published 2026-12-16T16:05:46Z: Testnet page: a framed market as tall as its content; the load error opens the login page
