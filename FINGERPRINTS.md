@@ -10,4 +10,4 @@ f0eb083ce12b33fbbcd27a25bcd545cde227fd9acd3410bb3874fa2414bf80cd  arena-client.j
 674db53c76066400cccfda3aac7f077cb02d670213c97991e14d3ed882b9b821  wallet.html
 ```
 
-Published 2026-12-20T08:38:40Z: page n8h: n8f plus the Up or Down lock span of a grid round taken up to a day past its own close
+Published 2026-12-20T11:44:13Z: page n8i: n8f plus the Up or Down lock span of a grid round taken up to a day past its own close
