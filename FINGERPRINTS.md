@@ -6,8 +6,8 @@ never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6
 ```
 fb1cd504f37a382e7aa538cacc6b7c746d3122a1b449be0a2a14aa561e3bbd2d  login.html
 2446e8f40645d673007740d2669a56ec34caa85c5202612b84b9fe00edbce050  index.html
-0845a74e1269d6915bef614154e109872bfbe21faf1a1d97da958aa183a7fc5f  arena-client.js
+f0eb083ce12b33fbbcd27a25bcd545cde227fd9acd3410bb3874fa2414bf80cd  arena-client.js
 674db53c76066400cccfda3aac7f077cb02d670213c97991e14d3ed882b9b821  wallet.html
 ```
 
-Published 2026-12-20T00:11:29Z: page n8f: n8e plus a paid entry sent first to a seated seat
+Published 2026-12-20T01:19:20Z: page n8g: n8f plus the Up or Down lock span of a grid round taken up to a day past its own close
