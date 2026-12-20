@@ -10,4 +10,4 @@ f0eb083ce12b33fbbcd27a25bcd545cde227fd9acd3410bb3874fa2414bf80cd  arena-client.j
 674db53c76066400cccfda3aac7f077cb02d670213c97991e14d3ed882b9b821  wallet.html
 ```
 
-Published 2026-12-20T15:09:30Z: page n8j: n8i plus the order merge retry and the order join past-wait
+Published 2026-12-20T19:37:47Z: page n8l: hosted sessions may reach the advert doors of the drawn committee
