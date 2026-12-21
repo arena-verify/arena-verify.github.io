@@ -4,7 +4,7 @@ csp-legacy default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval' 'unsaf
 entry verify.html
 453ce9ade45c94afd37053e32a697533cd93c27d8c76c7cfc62ca6c803195cd8  24469  apple-touch-icon.png
 cb99cf9bed856a616cc885afd67a8632fd15b8acc6c7cabfa47053daede43fe4  6090  apps/nextblock.webgl-pin.json
-dd99e68900e1140bf80be75e0d2475b39b1115bfb1ba48e39f400ef61225434e  3914775  arena-client.js
+fb9bdca41966c24fd53e580dbd0bd9833b3c16cc9dedff9854204d9718af5a78  3914465  arena-client.js
 d8832a9024b75d11e24016d15629b8b4f344977cabc9829a9ee51a24aaab3f61  97437  arena-curve.js
 4253d87dbf02a0bf3e3b79b546b15953e44f1c8e60bf294e658fc52f4d3f627a  5866  arena-embed.js
 ed97eca2aa8e803044d455087d37f343b176c2786f1e9dfc562f24f02a2987fd  26831  arena-icon-192.png
