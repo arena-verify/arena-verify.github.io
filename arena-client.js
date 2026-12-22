@@ -31810,10 +31810,70 @@ const notOpenedIn = (ms, recoveryRunning) => Object.assign(new Error(`the federa
 // kanban #6018: ONE RECOVERY AT A TIME IN A TAB; the turn passes on when it settles, or after RECOVERY_TURN_MS so one that never ends holds no other for good
 const RECOVERY_TURN_MS = 600000;
 let recoveryTurn = Promise.resolve();
+// HOW FAR A RECOVERY IS, READ FROM ITS OWN CHECKPOINT (kanban #6019, play tests 2026-12-21: 4 runs gave a recovery up at 180 s that was still reading;
+// measured on the shipped lock client: 1,626,251 items in slices of 10,000, about 1.1 MB each). Fedimint's mintv2 recovery writes its state row into
+// this page's store after every slice it scanned - module key ff<instance>21, value: next item and total, each a BigSize. Only that row counts as
+// progress: the client writes others (the guardians' addresses) whether or not anything of the history arrives.
+const RECOVERY_ROW = /^ff(?:[0-9a-f]{2}|fd[0-9a-f]{4})21$/i;
+function recoveryCheckpoint(keyHex, valueHex) {
+  if (!RECOVERY_ROW.test(String(keyHex || ''))) return null;
+  const v = String(valueHex || '');
+  let at = 0;
+  const next = () => {
+    const first = parseInt(v.slice(at, at + 2), 16), len = first < 0xfd ? 0 : first === 0xfd ? 4 : first === 0xfe ? 8 : 16;
+    const hex = len ? v.slice(at + 2, at + 2 + len) : v.slice(at, at + 2);
+    if (Number.isNaN(first) || hex.length < (len || 2) || !/^[0-9a-f]+$/i.test(hex)) throw new Error('short');
+    at += 2 + len;
+    return Number(BigInt('0x' + hex));
+  };
+  try { const done = next(), total = next(); return done <= total ? { done, total } : null; } catch { return null; }
+}
+const recoveries = new Map();   // `<federation>:<secret print>` -> { federation, done, total, running, atMs } of this tab
+let recoveryMovedMs = 0;        // when any recovery of this tab last read on: one waiting for its turn waits as long as the one before it moves
+/** Resolves as `p` does; rejects by name once no recovery of this tab has read anything for `stillMs` (a page that slept starts the wait again). */
+function untilStandstill(p, stillMs) {
+  let since = Date.now(), timer = null;
+  return new Promise((ok, no) => {
+    const look = () => {
+      const left = Math.max(since, recoveryMovedMs) + stillMs - Date.now();
+      if (left <= 0) { no(notOpenedIn(stillMs, true)); return; }
+      const due = Date.now() + left;
+      timer = setTimeout(() => { if (Date.now() - due > 5000) since = Date.now(); look(); }, left);
+    };
+    look();
+    p.then(ok, no);
+  }).finally(() => clearTimeout(timer));
+}
+const percentOf = (r) => (r && r.total > 0 ? Math.floor(100 * r.done / r.total) : null);
+/** The recovery running in this tab, for the page to say: { federation, done, total, percent }; null when none runs. */
+function recoveryNow() {
+  const r = [...recoveries.values()].filter((x) => x.running).sort((a, b) => b.atMs - a.atMs)[0];
+  return r ? { federation: r.federation, done: r.done, total: r.total, percent: percentOf(r) } : null;
+}
+/**
+ * WHETHER THIS SEED'S WALLET IN `federationId` STILL HAS TO BE RECOVERED HERE (kanban #6019): null when it is open for use; else
+ * { running, done, total, percent } - so no stake or order is started for a round before the wallet that pays it is there.
+ */
+function walletRestoring(storage, seed, federationId) {
+  try {
+    if (!storage || !(seed instanceof Uint8Array)) return null;
+    const fed = toHex(federationId), secret = walletSecretFor(seed, federationId), print = toHex(sha256(secret)).slice(0, 16);
+    const r = recoveries.get(`${fed}:${print}`);
+    const begun = storage.getItem(`arena.wallet.recovering.${fed.slice(0, 16)}.${print}`) === '1';
+    const due = !begun && seedRecovers(storage, seed) && storage.getItem(`arena.wallet.recovered.${fed.slice(0, 16)}.${print}`) === null && !pendingDeposits(storage, federationId).length;
+    if (!begun && !due) return null;
+    return { running: !!(r && r.running), done: r ? r.done : 0, total: r ? r.total : 0, percent: percentOf(r) };
+  } catch { return null; }
+}
+/** The same in a player's words. */
+const restoringWords = (r) => 'Your wallet is being restored on this device' + (r && r.percent !== null && r.percent !== undefined ? ': ' + r.percent + ' % read' : '') + '. Your sats are safe; you can play as soon as it is done.';
 function oneRecoveryAtATime(fn) {
   const run = recoveryTurn.then(fn, fn);
   let passed = null;
-  const turn = new Promise((r) => { passed = setTimeout(r, RECOVERY_TURN_MS); if (passed.unref) passed.unref(); run.then(r, r); }).finally(() => clearTimeout(passed));
+  // kanban #6019: the turn passes on after that long WITHOUT PROGRESS - on a slow link a recovery that reads on takes longer than 10 min
+  const turn = new Promise((r) => { const from = Date.now();
+    const look = () => { const left = Math.max(from, recoveryMovedMs) + RECOVERY_TURN_MS - Date.now(); if (left <= 0) { r(); return; } passed = setTimeout(look, left); if (passed.unref) passed.unref(); };
+    look(); run.then(r, r); }).finally(() => clearTimeout(passed));
   recoveryTurn = turn;
   return run;
 }
@@ -31881,13 +31941,13 @@ async function openPlayerWallet({ federationId, invite, seed, LockClient, storag
     // 12 of them in 25 min, ~245 connections, the whole link). The running one is waited for again, cut by name after joinWaitMs, and left running.
     const kept = open.get(key);
     onStep('the player wallet is still being recovered from the federation - the same recovery, waited for');
-    let cut = null;
-    try { const v = await Promise.race([kept, new Promise((_, no) => { cut = setTimeout(() => no(notOpenedIn(joinWaitMs, true)), joinWaitMs); })]); onStep('the player wallet is open'); return v; }
+    // kanban #6019: cut only once nothing more has arrived for joinWaitMs, not that long after the open
+    try { const v = await untilStandstill(kept, joinWaitMs); onStep('the player wallet is open'); return v; }
     catch (e) {
       if (e && e.recoveryRunning) throw e;
       if (open.get(key) === kept) open.delete(key);
       onStep(`the player wallet was not recovered (${e && e.message ? e.message : e}) - joining the federation again`);
-    } finally { clearTimeout(cut); }
+    }
   }
   if (open && open.has(key)) {
     const kept = open.get(key);
@@ -31926,11 +31986,24 @@ async function openPlayerWallet({ federationId, invite, seed, LockClient, storag
   onStep(kept ? 'reopening the player wallet this tab keeps for this federation'
     : again ? 'this wallet was joined empty here before - recovering it from the federation once'
     : recover ? 'recovering the player wallet of this seed from the federation' : 'joining the federation with the player wallet');
+  // kanban #6019: THE RECOVERY'S CHECKPOINTS READ AS THEY ARE WRITTEN - said each 5 %, and what the wait below is measured from
+  const progress = { federation: toHex(round.federationId), done: 0, total: 0, running: false, atMs: Date.now() };
+  let saidAt = -5;
+  const watched = (st) => (heavy || again ? { ...st, put(k, v) {
+    st.put(k, v);
+    const c = recoveryCheckpoint(k, v);
+    if (!c) return;
+    if (c.done > progress.done || !progress.total) { progress.atMs = Date.now(); recoveryMovedMs = Date.now(); }
+    Object.assign(progress, c);
+    const pct = percentOf(progress);
+    if (pct !== null && pct >= saidAt + 5) { saidAt = pct; onStep(`the player wallet is being recovered from the federation: ${pct} % read`); }
+  } } : st);
+  if (heavy && !ancestor) recoveries.set(`${toHex(round.federationId)}:${toHex(sha256(secret)).slice(0, 16)}`, progress);
   // AND A JOIN THAT NEVER ANSWERS IS REFUSED BY NAME after `joinWaitMs`, so PLAY can be pressed again
   let timer = null;
   // A CONFIG NO GUARDIAN OF THE INVITE GAVE (one guardian down): once more, with an invite naming every guardian this client has seen named
   // for the federation (guardian-invites.js)
-  const enter = (inv, st = store, how = recover ? LockClient.recover : LockClient.join) => how.call(LockClient, inv, toHex(round.federationId), toHex(secret), st);
+  const enter = (inv, st = store, how = recover ? LockClient.recover : LockClient.join) => how.call(LockClient, inv, toHex(round.federationId), toHex(secret), watched(st));
   const joinOnce = (st = store, how = undefined) => enter(invite, st, how).catch((e) => {
     const whole = /download client config/i.test(String((e && e.message) || e)) ? wholeInvite(invite) : null;
     if (!whole) throw e;
@@ -31962,11 +32035,12 @@ async function openPlayerWallet({ federationId, invite, seed, LockClient, storag
   noteInvite(invite);
   // kanban #6018: one recovery of this tab at a time - two federations' recoveries side by side each got half the link, and a slice that is not
   // in within Fedimint's slice timeout is dropped and downloaded again
-  const opening = (heavy ? oneRecoveryAtATime(() => joinOnce()) : joinOnce()).then((c) => (storage ? freshWallet(c, store, reopen, onStep, recoverAfresh) : c));
+  const opening = (heavy ? oneRecoveryAtATime(() => { progress.running = true; progress.atMs = recoveryMovedMs = Date.now(); return joinOnce().finally(() => { progress.running = false; }); }) : joinOnce()).then((c) => (storage ? freshWallet(c, store, reopen, onStep, recoverAfresh) : c));
   if (heavy && storage) opening.then(() => { try { storage.removeItem(recoveringKey); } catch { /* opened as a recovery again: cheap once it is done */ } }, () => {});
-  const joining = Promise.race([
+  // kanban #6019: A RECOVERY IS WAITED FOR AS LONG AS IT READS ON - the federation's whole history, minutes on a slow link; cut after joinWaitMs without any
+  const joining = heavy ? untilStandstill(opening, joinWaitMs) : Promise.race([
     opening,
-    new Promise((_, no) => { timer = setTimeout(() => no(notOpenedIn(joinWaitMs, heavy)), joinWaitMs); }),
+    new Promise((_, no) => { timer = setTimeout(() => no(notOpenedIn(joinWaitMs, false)), joinWaitMs); }),
   ]).finally(() => clearTimeout(timer));
   joining.then((c) => noteClientFederation(c, toHex(round.federationId)), () => {});
   // kanban #4904: a wallet recovered here (or of a seed not marked to recover, joined) is never recovered again by the step above
@@ -48106,16 +48180,18 @@ const RETRY_MS = 3000;
 const LOADS = new Map();
 
 /**
- * Load a game's start files from one fixed seat into the browser cache, one at a time. One load per game and page; it ends only when every file is
- * there: no overall limit, a stall or a failure is asked again. Answers the load: { gameId, bytes, total, files, count, ready, tries, promise }.
- * @param {{ seat: string, gameId: string, fetcher?: typeof fetch, astc?: boolean, loads?: Map, stallMs?: number, retryMs?: number }} o
+ * Load a game's start files from one seat into the browser cache, one at a time. `listFrom` (the lobby's own seat) answers the client whose list of
+ * files is read: another seat's GET /hosting/client is not readable from here. One load per game, seat and kind; a moving file is never cut, a stall
+ * or a failure is asked again - `giveUp` tries in a row without a byte end it `dead` (that seat is down: the caller takes another).
+ * Answers { gameId, seat, bytes, total, files, count, ready, dead, tries, promise }.
+ * @param {{ seat: string, gameId: string, listFrom?: string, scriptsOnly?: boolean, astc?: boolean, fetcher?: typeof fetch, loads?: Map, stallMs?: number, retryMs?: number, giveUp?: number }} o
  */
-function loadGame({ seat, gameId, fetcher = globalThis.fetch, astc = false, scriptsOnly = false, loads = LOADS, stallMs = LOAD_STALL_MS, retryMs = RETRY_MS }) {
-  const origin = String(seat || '').replace(/\/+$/, ''), id = String(gameId || '').toLowerCase();
-  if (!/^https?:\/\//.test(origin) || !/^[0-9a-f]{64}$/.test(id)) return null;
-  const held = scriptsOnly ? `${id}@${origin}` : id;
+function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, astc = false, scriptsOnly = false, loads = LOADS, stallMs = LOAD_STALL_MS, retryMs = RETRY_MS, giveUp = Infinity }) {
+  const clean = (x) => String(x || '').replace(/\/+$/, ''), origin = clean(seat), list0 = clean(listFrom), id = String(gameId || '').toLowerCase();
+  if (!/^https?:\/\//.test(origin) || !/^https?:\/\//.test(list0) || !/^[0-9a-f]{64}$/.test(id)) return null;
+  const held = `${id}@${origin}${scriptsOnly ? '#scripts' : ''}`;
   if (loads.has(held)) return loads.get(held);
-  const load = { gameId: id, bytes: 0, total: 0, files: 0, count: 0, ready: false, tries: 0, promise: null };
+  const load = { gameId: id, seat: origin, bytes: 0, total: 0, files: 0, count: 0, ready: false, dead: false, tries: 0, promise: null };
   loads.set(held, load);
   // one read, whole: the bytes counted as they come, cut only when none comes for stallMs
   const read = async (url, onBytes) => {
@@ -48123,24 +48199,32 @@ function loadGame({ seat, gameId, fetcher = globalThis.fetch, astc = false, scri
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), stallMs); };
     try {
       arm();
-      const r = await fetcher(url, { mode: 'cors', cache: 'force-cache', signal: stop.signal });
+      const r = await fetcher(url, { mode: 'cors', cache: 'force-cache', credentials: 'omit', signal: stop.signal });
       if (!r.ok) throw new Error(`${r.status}`);
       const size = Number(r.headers.get('content-length')) || 0, parts = [], body = r.body.getReader();
       for (;;) { arm(); const { done, value } = await body.read(); if (done) break; parts.push(value); seen += value.byteLength; onBytes(seen, size); }
       return parts;
     } finally { clearTimeout(timer); }
   };
-  const untilRead = async (url, onBytes) => {
-    for (;;) { try { return await read(url, onBytes); } catch { load.tries += 1; onBytes(0, 0); await new Promise((ok) => setTimeout(ok, retryMs)); } }
+  const untilRead = async (url, onBytes, most = Infinity) => {
+    for (let dry = 0; ;) {
+      let moved = false;
+      try { return await read(url, (seen, size) => { moved = true; onBytes(seen, size); }); } catch {
+        load.tries += 1; onBytes(0, 0); dry = moved ? 0 : dry + 1;
+        if (dry >= most) return null;
+        await new Promise((ok) => setTimeout(ok, retryMs));
+      }
+    }
   };
   load.promise = (async () => {
-    const html = new TextDecoder().decode(await new Blob(await untilRead(`${origin}/hosting/client?game=${id}`, () => {})).arrayBuffer());
-    // the framework is in both: Unity fetches it (from the lobby's seat) and runs it (from the hoster's)
+    const html = new TextDecoder().decode(await new Blob(await untilRead(`${list0}/hosting/client?game=${id}`, () => {})).arrayBuffer());
+    // the framework is in both: Unity fetches it (from the files' seat) and runs it (from the hoster's)
     const own = scriptsOf(html), list = scriptsOnly ? nearOf(html) : prefetchListOf(html, { astc }).filter((x) => !own.includes(x)); load.count = list.length;
     let before = 0;
     for (const p of list) {
       let last = 0;
-      await untilRead(origin + p, (seen, size) => { load.bytes = before + seen; load.total = Math.max(load.total, before + Math.max(size, seen)); last = seen; });
+      const got = await untilRead(origin + p, (seen, size) => { load.bytes = before + seen; load.total = Math.max(load.total, before + Math.max(size, seen)); last = seen; }, giveUp);
+      if (!got) { load.dead = true; loads.delete(held); return load; }
       before += last; load.bytes = before; load.files += 1;
     }
     load.total = before; load.ready = true;
@@ -48157,22 +48241,50 @@ function nearOf(html) {
   return [...new Set([...scriptsOf(html), ...(f ? [f[1]] : [])])];
 }
 
-const NEAR = new Map();
+/** Tries without a byte after which a seat counts as down for the load, and the time a second read of kept files may take. */
+const SEAT_TRIES = 3;
+const KEPT_MS = 5000;
+/** A browser that keeps nothing (private window, full storage) is let in only when loading it all again takes no longer than this. */
+const AGAIN_MS = 20000;
+const ROUNDS = new Map();
+
 /**
- * The scripts of a round's first hoster, loaded under that seat's own address before the stake. `hosters()` answers the ranked hosters
- * ({ origin }) and may fail while the committee is not drawn: asked again by the next call. One state per round: { ready, load }.
+ * ALL OF A ROUND'S FILES BEFORE ITS STAKE (kanban #6029). The play page may ask the round's own seats only (§25B.3, its connect-src), so the big files
+ * come from one of them: a seat they were loaded from before, else the lobby's own seat, else the hosters by rank; the scripts come from the first
+ * hoster that answers, the page runs scripts of its own address only. A seat that is down is left for the next. `hosters()` answers the ranked hosters
+ * ({ origin }) and may fail while the committee is not drawn: the next call asks again. One state per round:
+ * { ready, load (the running one), filesFrom, why }.
  */
-function loadHosterScripts({ roundId, gameId, here, hosters, rounds = NEAR, ...rest }) {
-  let st = rounds.get(roundId);
-  if (st) return st;
-  st = { ready: false, load: null, count: 0, files: 0, bytes: 0 };
+function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUNDS, loads = LOADS, now = () => Date.now(), giveUp = SEAT_TRIES, ...rest }) {
+  const held = rounds.get(roundId);
+  if (held) return held;
+  const st = { ready: false, load: null, filesFrom: null, why: '' };
   rounds.set(roundId, st);
   st.promise = (async () => {
     try {
-      const first = ((await hosters()) || []).find((h) => h && h.origin);
-      if (!first) throw new Error('no hoster with an address');
-      if (first.origin !== here) { st.load = loadGame({ seat: first.origin, gameId, scriptsOnly: true, ...rest }); if (!st.load) throw new Error('no such seat'); await st.load.promise; }
-      st.ready = true;
+      const at = [...new Set(((await hosters()) || []).map((h) => h && h.origin).filter(Boolean))];
+      const id = String(gameId).toLowerCase(), have = (o) => { const l = loads.get(`${id}@${o}`); return !!(l && l.ready); };
+      const order = [...at.filter(have), ...(at.includes(here) ? [here] : []), ...at].filter((o, i, a) => a.indexOf(o) === i);
+      const from = async (list, scriptsOnly) => {
+        for (const seat of list) {
+          const t0 = now(); st.load = loadGame({ seat, gameId, listFrom: here, scriptsOnly, astc, loads, giveUp, ...rest });
+          if (!st.load) continue;
+          const fresh = !st.load.ready; await st.load.promise;
+          if (st.load.dead) continue;
+          return { seat, ms: fresh ? now() - t0 : 0, bytes: st.load.bytes };
+        }
+        throw new Error('no seat of the round gave the files');
+      };
+      const big = await from(order, false);
+      const js = await from(at, true);
+      // KEPT, NOT ONLY LOADED: read again; a browser that keeps nothing downloads it all after the stake, so it must be fast enough for that
+      if (big.ms > KEPT_MS) {
+        const t0 = now(), again = new Map();
+        const l = loadGame({ seat: big.seat, gameId, listFrom: here, astc, loads: again, giveUp, ...rest }); await Promise.race([l.promise, new Promise((ok) => setTimeout(ok, KEPT_MS))]);
+        if (!l.ready && big.ms + js.ms > AGAIN_MS) { st.why = 'This browser does not keep the game\'s files (a private window, or its storage is full), and your connection is too slow to load them again in time. Open the game in a normal window.'; return st; }
+        st.keptMs = now() - t0;
+      }
+      st.filesFrom = big.seat; st.load = null; st.ready = true;
     } catch { if (rounds.get(roundId) === st) rounds.delete(roundId); }
     return st;
   })();
@@ -48181,10 +48293,20 @@ function loadHosterScripts({ roundId, gameId, here, hosters, rounds = NEAR, ...r
 
 /** What the card says while a stake waits for the game's files. */
 function loadWords(load) {
-  if (!load || load.ready) return '';
+  if (load && load.ready) return '';
+  if (!load) return 'Loading the game (starting). You join and pay when it is ready.';
   const mb = (n) => (n / 1e6).toFixed(1);
   const part = load.count ? `file ${Math.min(load.files + 1, load.count)} of ${load.count}, ${mb(load.bytes)} MB` : 'starting';
   return `Loading the game (${part}). You join and pay when it is ready.`;
+}
+
+/** Whether the play page will take the ASTC textures: the game shell's own rule (tools/hosted-nextblock/shell.js), so the right data file is loaded. */
+function takesAstc(doc = globalThis.document) {
+  try {
+    const g = doc.createElement('canvas').getContext('webgl2'); if (!g) return false;
+    const ex = g.getSupportedExtensions() || [], lose = g.getExtension('WEBGL_lose_context'); if (lose) lose.loseContext();
+    return ex.includes('WEBGL_compressed_texture_astc') && !ex.some((e) => /s3tc/i.test(e));
+  } catch { return false; }
 }
 
 // ---- arena-client/src/backup-gate.js
@@ -58077,6 +58199,22 @@ function hostedPick(rows, { stakeSats, nowMs = Date.now(), minLeftMs = 0, waitin
 }
 
 /**
+ * HOW MUCH OF A PAID ROUND'S ENTRY TIME MUST BE LEFT BEFORE ITS STAKE IS MADE (kanban #6029, live 2026-12-22 00:13:17Z: Play 50 s before the close while
+ * the welcome sats were still merging; the lock took 54 s and every seat refused the entry, 5 s late). hostedPick falls back to the round that closes
+ * last when none has its lead, and the join then took it. Such a tap waits for the next round instead: these rounds come every 90 s and are listed
+ * about 122 s ahead, so the wait is under a minute. 80 s while sats are arriving, 45 s otherwise. 0 for a free round, for a head-to-head round (its
+ * own meeting rule) and for a game whose stake is made inside it.
+ * `loadsAfter`: a version that loads its game after the stake (Next Block before v15) needs that time too: live 2026-12-22 02:05Z a v12 round was joined 22 s
+ * before its start, the game was up 23 s after it, the seats' start door closes at 20 s, and a run played to its end was signed FORFEIT. 75 s, or 95 s while
+ * sats are arriving: a round is that long open for a third of the time at the least, so the wait stays about a minute.
+ */
+function hostedEntryLead({ stakeSats, coming = false, headToHead = false, entersInGame = false, loadsAfter = false } = {}) {
+  if (!(Number(stakeSats) > 0) || headToHead || entersInGame) return 0;
+  return (coming ? 80000 : 45000) + (loadsAfter ? (coming ? 15000 : 30000) : 0);
+}
+const HOSTED_LATE_WORDS = 'The round that is open now closes too soon for your stake - you join the next one by yourself.';
+
+/**
  * WHETHER A VERSION'S ROUNDS ARE OFFERED FOR A STAKE (kanban #6051, live 2026-12-21: Next Block v14's grid was drawn from a census where 6 nodes named
  * v14, one short of listed (game-listing.js). The tile offered v14 over the listed v12, moved the stake's e-cash and only then refused the entry "not
  * listed by the census" - for every player). A version the newest checked census does not list is not offered, so the family's newest listed one is.
@@ -59604,7 +59742,7 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          lockStake: lockStake, handLock: handLock, lockSecretFor: lockSecretFor, lockLine: lockLine,
          lockClaimer: lockClaimer, postLockClaim: postLockClaim,
          fetchReserveKey: fetchReserveKey, fetchReservesTotal: fetchReservesTotal, fetchReservesPaymentsOut: fetchReservesPaymentsOut, paymentOutLine: paymentOutLine, fetchProposals: fetchProposals, fetchNetworkId: fetchNetworkId, signedProposal: signedProposal, signedComment: signedComment, signedName: signedName, forumIdentity: forumIdentity, forumNameOf: forumNameOf, giftDonation: giftDonation, signedLeaderboardPayout: signedLeaderboardPayout, splitFromPercents: splitFromPercents, fetchLeaderboards: fetchLeaderboards, heightAtDate: heightAtDate, LB_SCOPE: LB_SCOPE, LB_PERIOD_DAYS: LB_PERIOD_DAYS, LB_TOP_MAX: LB_TOP_MAX, fetchFees: fetchFees, feeChangesFrom: feeChangesFrom, signedFeeProposal: signedFeeProposal, earliestActivation: earliestActivation, roundFeesLine: roundFeesLine, marketFeesLine: marketFeesLine, marketFeeBpsOf: marketFeeBpsOf, FEE_UNITS: FEE_UNITS, FEES: FEES, FEES_TODAY: FEES_TODAY, feeProposalStands: feeProposalStands, zapPlayer: zapPlayer, collectZaps: collectZaps, referralOf: referralOf, referralNameFor: referralNameFor, myOrdersFromEntries: myOrdersFromEntries, mountExchange: mountExchange, exchangeLadder: exchangeLadder, exchangeHistory: exchangeHistory, exchangeVolume: exchangeVolume, giftAmountOf: giftAmountOf, giftRecipientsLine: giftRecipientsLine, GIFT_CHOICES_SAT: GIFT_CHOICES_SAT, postFunding: postFunding, newProposalKey: newProposalKey, keyOfNsec: keyOfNsec, npubOf: npubOf, npubOfKey: npubOfKey, reservesDonation: reservesDonation, reservesDonationForRound: reservesDonationForRound, roundPaysReserves: roundPaysReserves, roundGiftsInFee: roundGiftsInFee,
-         playerWallet: playerWallet, openPlayerWallet: openPlayerWallet, FAUCET_GRANTS: FAUCET_GRANTS, askFaucet: askFaucet, faucetEcashRowOnce: faucetEcashRowOnce, forgetPhraseWallets: forgetPhraseWallets, useSeatedGateways: useSeatedGateways, seatedGatewaysOf: seatedGatewaysOf, walletDepositOffer: walletDepositOffer, walletDepositChoices: walletDepositChoices, fundPlayerWallet: fundPlayerWallet, earlyDepositOffer: earlyDepositOffer, joinFundingPlan: joinFundingPlan, notSpendableYet: notSpendableYet, walletSecretFor: walletSecretFor, markSeedRecover: markSeedRecover, tidyStorage: tidyStorage, seedRecovers: seedRecovers,
+         playerWallet: playerWallet, openPlayerWallet: openPlayerWallet, recoveryNow: recoveryNow, walletRestoring: walletRestoring, restoringWords: restoringWords, FAUCET_GRANTS: FAUCET_GRANTS, askFaucet: askFaucet, faucetEcashRowOnce: faucetEcashRowOnce, forgetPhraseWallets: forgetPhraseWallets, useSeatedGateways: useSeatedGateways, seatedGatewaysOf: seatedGatewaysOf, walletDepositOffer: walletDepositOffer, walletDepositChoices: walletDepositChoices, fundPlayerWallet: fundPlayerWallet, earlyDepositOffer: earlyDepositOffer, joinFundingPlan: joinFundingPlan, notSpendableYet: notSpendableYet, walletSecretFor: walletSecretFor, markSeedRecover: markSeedRecover, tidyStorage: tidyStorage, seedRecovers: seedRecovers,
          withdrawPlayerWallet: withdrawPlayerWallet,
          onStorageRefused: onStorageRefused, packWallets: packWallets, scanLostDeposits: scanLostDeposits, saveLock: saveLock, savedLock: savedLock, markLockCommitted: markLockCommitted, reopenUncheckedDone: reopenUncheckedDone, releaseUntakenEntry: releaseUntakenEntry, entryHeldAt: entryHeldAt, ownEntrySeated: ownEntrySeated, joinSaidRoundFull: joinSaidRoundFull, keptLockUse: keptLockUse,
          reconcileKeptLock: reconcileKeptLock, bindLockEntry: bindLockEntry, lockRecordOf: lockRecordOf, collectState: collectState, collectOrder: collectOrder, forfeitCheck: forfeitCheck, settlementAgreement: settlementAgreement, useWalletGate: useWalletGate,
@@ -59634,7 +59772,7 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          handoffHostedRound: handoffHostedRound, handoffRankKey: handoffRankKey, handoffHosters: handoffHosters, handoffPickHoster: handoffPickHoster, handoffProveAt: handoffProveAt, handoffCheck: handoffCheck, handoffMake: handoffMake, handoffEncode: handoffEncode, handoffDecode: handoffDecode, handoffPlayUrl: handoffPlayUrl, handoffBackOf: handoffBackOf, handoffReturnUrl: handoffReturnUrl, handoffReturned: handoffReturned, handoffNotice: handoffNotice, handoffResultLine: handoffResultLine, handoffSignedResult: handoffSignedResult, handoffLeaving: handoffLeaving, handoffRemember: handoffRemember, handoffRecordOf: handoffRecordOf, HANDOFF_NOTICE_MS: HANDOFF_NOTICE_MS, HANDOFF_AUTO_MS: HANDOFF_AUTO_MS, HANDOFF_AUTO_RUNNING_MS: HANDOFF_AUTO_RUNNING_MS, handoffNoticeTimes: handoffNoticeTimes, HANDOFF_VERSION: HANDOFF_VERSION, confirmUrl: confirmUrl, confirmRoundOf: confirmRoundOf, confirmCheck: confirmCheck, confirmWords: confirmWords, confirmAnswer: confirmAnswer, askedEntryVerdict: askedEntryVerdict, confirmOrderMost: confirmOrderMost, confirmCostSats: confirmCostSats, confirmAllowanceSet: confirmAllowanceSet, confirmAllowanceOf: confirmAllowanceOf, confirmAllowanceCovers: confirmAllowanceCovers, confirmAllowanceSpend: confirmAllowanceSpend, CONFIRM_ALLOWANCE_KEY: CONFIRM_ALLOWANCE_KEY, CONFIRM_PRICE_SCALE: CONFIRM_PRICE_SCALE, CONFIRM_KINDS: CONFIRM_KINDS, CONFIRM_REQUEST: CONFIRM_REQUEST, CONFIRM_ANSWER: CONFIRM_ANSWER, CONFIRM_READY: CONFIRM_READY,
          HANDOFF_PROBE_MS: HANDOFF_PROBE_MS, HANDOFF_HOSTER_GONE_MS: HANDOFF_HOSTER_GONE_MS, HANDOFF_ASKS_PER_MIN: HANDOFF_ASKS_PER_MIN, HANDOFF_FAIL_KEEP_MS: HANDOFF_FAIL_KEEP_MS, handoffReadyAt: handoffReadyAt, handoffPendingKeep: handoffPendingKeep, handoffPendingOf: handoffPendingOf, handoffPendingDone: handoffPendingDone, handoffMovedLine: handoffMovedLine, handoffWayBack: handoffWayBack, handoffSessionSecret: handoffSessionSecret, handoffSessionPkcs8: handoffSessionPkcs8, HANDOFF_SESSION_TAG: HANDOFF_SESSION_TAG, handoffReturnedVia: handoffReturnedVia, handoffRecordToResume: handoffRecordToResume, handoffRanksOf: handoffRanksOf, handoffFailover: handoffFailover, handoffHosterFetch: handoffHosterFetch, checkHostingReady: checkHostingReady,
          handoffEntersInGame: handoffEntersInGame,
-         hostedKinds: hostedKinds, hostedPick: hostedPick, loadGame: loadGame, loadHosterScripts: loadHosterScripts, loadsFirst: loadsFirst, loadWords: loadWords, versionTakesStake: versionTakesStake, hostedNoDay: hostedNoDay, hostedAutoJoin: hostedAutoJoin, hostedPlayLabel: hostedPlayLabel, confirmStakeStarted: confirmStakeStarted, dayRunOf: dayRunOf, hostedResult: hostedResult,
+         hostedKinds: hostedKinds, hostedPick: hostedPick, hostedEntryLead: hostedEntryLead, HOSTED_LATE_WORDS: HOSTED_LATE_WORDS, loadGame: loadGame, loadRound: loadRound, takesAstc: takesAstc, loadsFirst: loadsFirst, loadWords: loadWords, versionTakesStake: versionTakesStake, hostedNoDay: hostedNoDay, hostedAutoJoin: hostedAutoJoin, hostedPlayLabel: hostedPlayLabel, confirmStakeStarted: confirmStakeStarted, dayRunOf: dayRunOf, hostedResult: hostedResult,
          FRAME_BACK: FRAME_BACK, FRAME_FROM: FRAME_FROM, frameSpeaks: frameSpeaks, frameBackOf: frameBackOf, FRAME_NEXT: FRAME_NEXT, confirmWorkingWords: confirmWorkingWords, FRAME_SIZE: FRAME_SIZE, frameSizeOf: frameSizeOf,
          dayEntryOf: dayEntryOf, dayGameOf: dayGameOf, DAY_JOIN_LEAD_MS: DAY_JOIN_LEAD_MS, readDayBoards: readDayBoards, DAY_BOARD_WAIT_MS: DAY_BOARD_WAIT_MS, freshJoinTick: freshJoinTick, dayClockRefusal: dayClockRefusal,
          ecashTransferStep: ecashTransferStep, readEcashTransfer: readEcashTransfer, moveEcashTransfer: moveEcashTransfer, ecashTransferMsatInFlight: ecashTransferMsatInFlight, ecashFaceValue: ecashFaceValue,
