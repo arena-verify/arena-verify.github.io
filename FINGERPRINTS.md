@@ -4,10 +4,10 @@ The SHA-256 of the files a browser loads first from https://arena-verify.github.
 never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6e6471b36e771da1e6e29432907ef22e35e422e8bf2893d55cec5c4c78e): FINGERPRINTS.md.sigs.
 
 ```
-3974a22404a493c944be158649e07580d425c897ddf4c4e287b52f2b6851d163  login.html
+8abc6e98d7025484891db0d6fea9cc605f92da4956e990b45a7dd39c39c1a212  login.html
 2446e8f40645d673007740d2669a56ec34caa85c5202612b84b9fe00edbce050  index.html
-c95085990070cf8fee99499ae84c2a3fffc25d4558fa404a1a4ee31d00964413  arena-client.js
-1f7e6bbd23cb9f3fc2ab9bd66f04ff27446621d4debf8c1dcb6cfb29408a7146  wallet.html
+03ef6ec38c40aa0995f5fae6dba945d8ac5b471ea486c9c83e87329bc9cd8aaa  arena-client.js
+9023fb84e2abfbb8fa3e4f43dc845276205be461d1a7daa3ca1d297040aae9fc  wallet.html
 ```
 
-Published 2026-12-22T05:34:23Z: page n9f: every listed round decides the pocket; the wallet frame is of the same build and pays market rounds out
+Published 2026-12-22T14:45:37Z: page n9q
