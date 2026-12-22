@@ -36318,13 +36318,25 @@ async function landPendingCredits({ client, storage, federationId, wallet = null
   return wrote;
 }
 
+/**
+ * THE WALLET A COLLECT PAYS INTO (kanban #5949, protocol-42 devnet, Up or Down round 5dcab6d9: the winner's 100,980 msat payout was never
+ * collected - the wallet frame, the only holder of a framed entry's round key, collects from the round's decoded contract, which carries no
+ * marketTerms, and every ask ended "no stake is locked to this round: that round names stake_expiry_blocks 496 where §23.1 rules 144"). A
+ * collect makes no lock: the lock-span rule a stake is held to (paysIntoALock) is not asked of it. It is the player wallet of the round's
+ * federation - the same open wallet playerWallet gives (one per seed and federation) - opened by that federation alone.
+ */
+function collectWallet({ round, invite, seed, LockClient, storage }) {
+  if (!round || !roundLocks(round)) throw new Error('this round names no federation, so nothing of it is collected into a wallet');
+  return openPlayerWallet({ federationId: round.federationId, invite, seed, LockClient, storage });
+}
+
 async function collectIntoPlayerWallet({ look, round, roundId, invite, seed, curve, LockClient, storage, nodes, fetcher, order = 0 } = {}) {
   // kanban #3783: rows waiting for their notes are looked at on every pass, also after the round owes nothing more
   if (storage && round && round.federationId instanceof Uint8Array && pendingCreditKeys(storage, round.federationId).length) {
-    try { await landPendingCredits({ client: await playerWallet({ round, invite, seed, LockClient, storage }), storage, federationId: round.federationId, wallet: walletTagOf(seed, round.federationId) }); } catch { /* the next pass */ }
+    try { await landPendingCredits({ client: await collectWallet({ round, invite, seed, LockClient, storage }), storage, federationId: round.federationId, wallet: walletTagOf(seed, round.federationId) }); } catch { /* the next pass */ }
   }
   if (!look || !(look.payoutMsat > 0n || look.stakeMsat > 0n || look.refundMsat > 0n)) return { collected: false, creditedMsat: 0n };
-  const client = await playerWallet({ round, invite, seed, LockClient, storage });
+  const client = await collectWallet({ round, invite, seed, LockClient, storage });
   const got = await collectOwed({ look, client, round, roundId, invite, seed, curve, LockClient, storage, nodes, order, ...(fetcher ? { fetcher } : {}) });
   // WHAT THE REDEEMS BROUGHT, NOT WHAT THE WALLET GREW WHILE THEY RAN (kanban #2350, #2038): the page locks the next stake from this same wallet meanwhile
   const brought = collectBrought(got);
@@ -48194,22 +48206,25 @@ function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, a
   const load = { gameId: id, seat: origin, bytes: 0, total: 0, files: 0, count: 0, ready: false, dead: false, tries: 0, promise: null };
   loads.set(held, load);
   // one read, whole: the bytes counted as they come, cut only when none comes for stallMs
-  const read = async (url, onBytes) => {
+  // `anew`: a seat that REFUSED is asked itself again (kanban #6050, devnet 2026-12-22: one 429 was kept by the browser, `force-cache` gave it back
+  // every 3 s and no second request ever left - `Loading the game (starting)` for good). A file cut on its way keeps what the browser holds of it
+  const read = async (url, onBytes, anew) => {
     const stop = new AbortController(); let timer = null, seen = 0;
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), stallMs); };
     try {
       arm();
-      const r = await fetcher(url, { mode: 'cors', cache: 'force-cache', credentials: 'omit', signal: stop.signal });
-      if (!r.ok) throw new Error(`${r.status}`);
+      const r = await fetcher(url, { mode: 'cors', cache: anew ? 'reload' : 'force-cache', credentials: 'omit', signal: stop.signal });
+      if (!r.ok) throw Object.assign(new Error(`${r.status}`), { refused: true });
       const size = Number(r.headers.get('content-length')) || 0, parts = [], body = r.body.getReader();
       for (;;) { arm(); const { done, value } = await body.read(); if (done) break; parts.push(value); seen += value.byteLength; onBytes(seen, size); }
       return parts;
     } finally { clearTimeout(timer); }
   };
   const untilRead = async (url, onBytes, most = Infinity) => {
-    for (let dry = 0; ;) {
+    for (let dry = 0, anew = false; ;) {
       let moved = false;
-      try { return await read(url, (seen, size) => { moved = true; onBytes(seen, size); }); } catch {
+      try { return await read(url, (seen, size) => { moved = true; onBytes(seen, size); }, anew); } catch (e) {
+        anew = !!(e && e.refused);
         load.tries += 1; onBytes(0, 0); dry = moved ? 0 : dry + 1;
         if (dry >= most) return null;
         await new Promise((ok) => setTimeout(ok, retryMs));
