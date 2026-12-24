@@ -31821,17 +31821,17 @@ function loadNumbers(state, samples = [], least = 0) {
   return { percent, doneMB: done / 1e6, totalMB: all ? whole / 1e6 : null, mbPerS, secondsLeft: all && mbPerS > 0 && whole > done ? Math.ceil((whole - done) / (mbPerS * 1e6)) : null };
 }
 
-const LOAD_SCREEN_AFTER_MS = 400;
 const LOAD_SCREEN_STEP_MS = 200;
 
+const LOAD_STILL_MS = 45000;
 function loadScreen({ name, icon = () => null, waiting, there, back, doc = globalThis.document, now = () => Date.now(), every = (f, ms) => setInterval(f, ms), stop = (t) => clearInterval(t) }) {
-  let timer = null, since = 0, ui = null, samples = [], percent = 0;
+  let timer = null, ui = null, samples = [], percent = 0, told = null, sent = false, shut = null, far = 0, watched = false, still = { words: '', at: 0 };
   const el = (tag, cls, words = '') => { const e = doc.createElement(tag); e.className = cls; if (words) e.textContent = words; return e; };
   const say = (e, words) => { if (e.textContent !== words) e.textContent = words; };   // unchanged words are not written: a status line is read out when they are
   const close = () => {
     if (ui) ui.box.remove();
     if (timer !== null) stop(timer);
-    timer = null; ui = null; since = 0; samples = []; percent = 0;
+    timer = null; ui = null; samples = []; percent = 0; told = null; sent = false; far = 0; watched = false; still = { words: '', at: 0 };
   };
   const open = () => {
     const box = el('div', 'arena-load'), card = el('div', 'arena-load-card'), head = el('div', 'arena-load-head'), logo = el('div', 'arena-load-logo');
@@ -31845,30 +31845,50 @@ function loadScreen({ name, icon = () => null, waiting, there, back, doc = globa
     nums.append(mb, speed, left);
     const stake = el('p', 'arena-load-stake'), said = el('p', 'arena-load-said'); said.setAttribute('role', 'status');
     const leave = el('button', 'arena-load-back', 'Back to the games'); leave.type = 'button';
-    leave.onclick = () => { close(); back(); };
+    leave.onclick = () => { const stops = !!told && told.busy && !told.out && !sent; if (!stops) shut = told && told.key; close(); if (stops) back(); };
     card.append(head, bar, nums, stake, said, leave); box.append(card); doc.body.append(box);
     if (leave.focus) leave.focus();
-    ui = { box, bar, mb, speed, left, stake, said };
+    ui = { box, bar, nums, mb, speed, left, stake, said, leave };
   };
-  const step = () => {
-    const w = waiting();
-    if (!w) return close();
-    if (w.files.ready || w.files.why) { const watched = since > 0; close(); if (watched) there(); return; }
-    const t = now(), loading = !!(w.files.load || w.files.big);
-    if (!since) since = t;
-    if (timer === null) timer = every(step, LOAD_SCREEN_STEP_MS);
+  const numbers = (w, t) => {
+    const loading = !!(w.files.load || w.files.big);
     samples.push([t, loading ? loadCame(w.files) : samples.length ? samples[samples.length - 1][1] : 0]);
     while (samples.length > 2 && samples[1][0] <= t - LOAD_SPEED_MS) samples.shift();
     const n = loadNumbers(w.files, samples, percent); percent = n.percent;
-    if (!ui) { if (t - since < LOAD_SCREEN_AFTER_MS) return; open(); }
-    ui.bar.setAttribute('aria-valuenow', String(Math.floor(percent))); ui.bar.firstChild.style.width = percent.toFixed(1) + '%';
-    if (loading || !ui.mb.textContent) say(ui.mb, n.totalMB === null ? `${n.doneMB.toFixed(1)} MB` : `${n.doneMB.toFixed(1)} of ${n.totalMB.toFixed(1)} MB`);
-    say(ui.speed, `${n.mbPerS.toFixed(n.mbPerS > 0 && n.mbPerS < 0.1 ? 2 : 1)} MB/s`);
-    say(ui.left, n.secondsLeft === null ? '' : `about ${n.secondsLeft} s left`);
-    say(ui.stake, w.stakeSats > 0 ? `You join and pay ${Number(w.stakeSats).toLocaleString('en-US')} sat when it is loaded.` : 'You join when it is loaded.');
-    say(ui.said, n.mbPerS === 0 && percent < 100 && t - samples[0][0] >= LOAD_SPEED_MS ? 'No data is coming at the moment, still trying.' : '');
+    return () => {
+      if (loading || !ui.mb.textContent) say(ui.mb, n.totalMB === null ? `${n.doneMB.toFixed(1)} MB` : `${n.doneMB.toFixed(1)} of ${n.totalMB.toFixed(1)} MB`);
+      say(ui.speed, `${n.mbPerS.toFixed(n.mbPerS > 0 && n.mbPerS < 0.1 ? 2 : 1)} MB/s`);
+      say(ui.left, n.secondsLeft === null ? '' : `about ${n.secondsLeft} s left`);
+      say(ui.stake, w.stakeSats > 0 ? `You join and pay ${Number(w.stakeSats).toLocaleString('en-US')} sat when it is loaded.` : 'You join when it is loaded.');
+      say(ui.said, percent >= 100 ? 'Checking the game\u2019s files \u2026' : n.mbPerS === 0 && t - samples[0][0] >= LOAD_SPEED_MS ? 'No data is coming at the moment, still trying.' : '');
+    };
   };
-  return { step, close };
+  const barAt = (at) => { ui.bar.setAttribute('aria-valuenow', String(Math.floor(at))); ui.bar.firstChild.style.width = at.toFixed(1) + '%'; };
+  const step = () => {
+    if (!told) return close();
+    const t = now(), w = waiting(), files = !sent && told.busy && w && !w.files.ready && !w.files.why ? w : null;
+    if (watched && w && (w.files.ready || w.files.why)) { watched = false; if (w.files.ready) percent = 100; there(); return; }   // the lobby goes on with them now, not at its next beat
+    if (!ui) open();
+    if (timer === null) timer = every(step, LOAD_SCREEN_STEP_MS);
+    ui.nums.hidden = !files; ui.bar.hidden = !told.busy;
+    if (files) { watched = true; const draw = numbers(files, t); far = Math.max(far, 4 + percent * 0.76); draw(); ui.leave.hidden = false; say(ui.leave, 'Back to the games'); barAt(far); return; }
+    const out = sent || told.out, words = told.busy ? told.words : told.words.replace(/ Tap to (try again|play the next round)\.$/, '');
+    if (still.words !== words) still = { words, at: t };
+    if (told.busy) far = Math.max(far, out || percent >= 100 ? 80 + 5 * (told.done || 0) : Math.min(4, 2 * (told.done || 0)));
+    say(ui.said, words); const late = out && told.busy && t - still.at >= LOAD_STILL_MS;
+    say(ui.stake, late ? 'Your entry goes on, also while you look at the games. The game\u2019s tile tells you how it stands.' : !(told.stakeSats > 0) || !told.busy ? '' : `${out ? 'Your stake:' : 'You join and pay'} ${Number(told.stakeSats).toLocaleString('en-US')} sat${out ? '' : ' when it is loaded'}.`);
+    ui.leave.hidden = out && told.busy && !late; say(ui.leave, late ? 'Show the games' : 'Back to the games');   // other words than the button that gives the tap up
+    barAt(far);
+  };
+  const tell = (state, { key = 0, stakeSats = 0, out = false } = {}) => {
+    if (!state || !state.words || shut === key || (!ui && !state.busy)) { close(); return; }
+    if (told && told.key !== key) close();
+    if (!state.busy || out) sent = false;   // the join itself says it now
+    told = { ...state, key, stakeSats, out }; step();
+  };
+  const going = () => { sent = true; if (ui) ui.leave.hidden = true; };
+  const away = () => { if (told) shut = told.key; close(); };
+  return { step, close, tell, going, away };
 }
 
 function loadWords(load) {
