@@ -31629,25 +31629,39 @@ const loadsFirst = ({ name, version } = {}) => Object.prototype.hasOwnProperty.c
 const LOAD_STALL_MS = 30000;
 const RETRY_MS = 3000;
 const LOADS = new Map();
+const SIZES = new Map(), SIZES_KEY = 'arena.load.sizes.v1', SIZES_KEPT = 64;
+const HEADS = new Map();   // address -> the AbortController of its HEAD
+const sizesStore = () => { try { return globalThis.localStorage || null; } catch { return null; } };
+const sizesRead = (known) => {
+  if (known !== SIZES || SIZES.size) return;
+  try { for (const [p, n] of Object.entries(JSON.parse(sizesStore().getItem(SIZES_KEY) || '{}'))) if (Number(n) > 0) SIZES.set(p, Number(n)); } catch { /* none kept */ }
+};
+const sizeKeep = (known, path, n) => {
+  if (!(n > 0) || known.get(path) === n) return;
+  known.delete(path); known.set(path, n); while (known.size > SIZES_KEPT) known.delete(known.keys().next().value);
+  if (known === SIZES) try { sizesStore().setItem(SIZES_KEY, JSON.stringify(Object.fromEntries(SIZES))); } catch { /* this page only */ }
+};
 const LOAD_SIZE_MS = 4000;
 const LOAD_SPEED_MS = 5000;
+const LOAD_GAP_MS = 2000;
 
-function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, astc = false, scriptsOnly = false, loads = LOADS, stallMs = LOAD_STALL_MS, retryMs = RETRY_MS, giveUp = Infinity, sizes = true, sizeMs = LOAD_SIZE_MS, ended = null, page = null }) {
+function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, astc = false, scriptsOnly = false, loads = LOADS, stallMs = LOAD_STALL_MS, retryMs = RETRY_MS, giveUp = Infinity, sizes = true, sizeMs = LOAD_SIZE_MS, ended = null, page = null, known = SIZES, now = () => Date.now() }) {
   const clean = (x) => String(x || '').replace(/\/+$/, ''), origin = clean(seat), list0 = clean(listFrom), id = String(gameId || '').toLowerCase();
   if (!/^https?:\/\//.test(origin) || !/^https?:\/\//.test(list0) || !/^[0-9a-f]{64}$/.test(id)) return null;
   const held = `${id}@${origin}${scriptsOnly ? '#scripts' : ''}`;
   if (loads.has(held)) return loads.get(held);
-  const load = { gameId: id, seat: origin, bytes: 0, total: 0, files: 0, count: 0, ready: false, dead: false, tries: 0, promise: null, rows: [], after: [], came: 0, asking: false };
-  loads.set(held, load);
+  const load = { gameId: id, seat: origin, bytes: 0, total: 0, files: 0, count: 0, ready: false, dead: false, tries: 0, promise: null, rows: [], after: [], came: 0, asking: false, movedMs: 0 };
+  loads.set(held, load); sizesRead(known);
   const read = async (url, onBytes, anew) => {
     const stop = new AbortController(); let timer = null, seen = 0; if (ended) ended.addEventListener('abort', () => stop.abort(), { once: true });
+    let last = now(); const beat = () => { const t = now(); load.movedMs += Math.min(Math.max(0, t - last), LOAD_GAP_MS); last = t; };
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), stallMs); };
     try {
-      arm();
-      const r = await fetcher(url, { mode: 'cors', cache: anew ? 'reload' : 'force-cache', credentials: 'omit', signal: stop.signal });
+      arm(); { const h = HEADS.get(url); if (h) h.abort(); }
+      const r = await fetcher(url, { mode: 'cors', cache: anew ? 'reload' : 'force-cache', credentials: 'omit', signal: stop.signal }); beat();
       if (!r.ok) throw Object.assign(new Error(`${r.status}`), { refused: true });
-      const size = Number(r.headers.get('content-length')) || 0, parts = [], body = r.body.getReader();
-      for (;;) { arm(); const { done, value } = await body.read(); if (done) break; parts.push(value); seen += value.byteLength; onBytes(seen, size); }
+      const size = Number(r.headers.get('content-length')) || 0, parts = [], body = r.body.getReader(); onBytes(0, size);
+      for (;;) { arm(); const { done, value } = await body.read(); beat(); if (done) break; parts.push(value); seen += value.byteLength; onBytes(seen, size); }
       return parts;
     } finally { clearTimeout(timer); }
   };
@@ -31655,7 +31669,7 @@ function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, a
     for (let dry = 0, anew = false; ;) {
       if (ended && ended.aborted) return null;   // ended in the pause before this try: nothing more goes over the line
       let moved = false;
-      try { return await read(url, (seen, size) => { moved = true; onBytes(seen, size); }, anew); } catch (e) {
+      try { return await read(url, (seen, size) => { if (seen > 0) moved = true; onBytes(seen, size); }, anew); } catch (e) {
         if (ended && ended.aborted) return null;
         anew = !!(e && e.refused); if (anew) load.refused = true;
         load.tries += 1; onBytes(0, 0); dry = moved ? 0 : dry + 1;
@@ -31664,35 +31678,35 @@ function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, a
       }
     }
   };
-  const askSizes = () => {
+  const askSizes = (reading) => {
     const wanted = new Map();
-    for (const row of [...load.rows, ...load.after]) wanted.set(row.path, [...(wanted.get(row.path) || []), row]);
+    for (const row of [...load.rows, ...load.after]) if (!row.size && row.path !== reading) wanted.set(row.path, [...(wanted.get(row.path) || []), row]);
     load.asking = true;
     Promise.all([...wanted].map(async ([path, rows]) => {
-      const stop = new AbortController(), timer = setTimeout(() => stop.abort(), sizeMs);
+      const stop = new AbortController(), timer = setTimeout(() => stop.abort(), sizeMs); HEADS.set(origin + path, stop);
       try {
         const r = await fetcher(origin + path, { method: 'HEAD', mode: 'cors', cache: 'force-cache', credentials: 'omit', signal: stop.signal });
         const n = r.ok ? Number(r.headers.get('content-length')) || 0 : 0;
         for (const row of rows) if (n && !row.size) row.size = n;
-      } catch { /* left unknown */ } finally { clearTimeout(timer); }
+      } catch { /* left unknown */ } finally { clearTimeout(timer); if (HEADS.get(origin + path) === stop) HEADS.delete(origin + path); }
     })).then(() => { load.asking = false; });
   };
   load.promise = (async () => {
     const html = load.page = page || new TextDecoder().decode(await new Blob(await untilRead(`${list0}/hosting/client?game=${id}`, () => {})).arrayBuffer());
     const own = scriptsOf(html), list = scriptsOnly ? nearOf(html) : prefetchListOf(html, { astc }).filter((x) => !own.includes(x)); load.count = list.length;
-    load.rows = list.map((path) => ({ path, size: 0, got: 0, done: false }));
-    load.after = scriptsOnly ? [] : nearOf(html).map((path) => ({ path, size: 0 }));
+    load.rows = list.map((path) => ({ path, size: sizes ? known.get(path) || 0 : 0, got: 0, done: false }));
+    load.after = scriptsOnly ? [] : nearOf(html).map((path) => ({ path, size: sizes ? known.get(path) || 0 : 0 }));
     let before = 0;
     for (const [i, p] of list.entries()) {
       const row = load.rows[i];
       let last = 0;
       const getting = untilRead(origin + p, (seen, size) => {
         load.came += Math.max(0, seen - last); last = seen;
-        if (size) row.size = size;
+        if (size) { row.size = size; sizeKeep(known, p, size); }
         row.got = Math.max(row.got, row.size ? Math.min(seen, row.size) : seen);
         load.bytes = before + seen; load.total = Math.max(load.total, before + Math.max(size, seen));
       }, giveUp);
-      if (i === 0 && sizes) askSizes();   // after the first file is asked for, so nothing stands before it
+      if (i === 0 && sizes) askSizes(p);   // after the first file is asked for, so nothing stands before it; its own answer names its size
       const got = await getting;
       if (!got) { load.dead = true; loads.delete(held); return load; }
       row.size = row.size || last; row.got = row.size; row.done = true;
@@ -31714,6 +31728,16 @@ const SEAT_TRIES = 3;
 const KEPT_AGAIN_MS = 10000;
 const AGAIN_MS = 20000;
 const SLEPT_MS = 1000;
+function sameSite(here, origin) {
+  let a, b; try { a = new URL(here); b = new URL(origin); } catch { return false; }
+  if (a.protocol !== b.protocol) return false;
+  if (a.hostname === b.hostname) return true;
+  if ([a, b].some((u) => /^[\d.]+$|:/.test(u.hostname))) return false;
+  const x = a.hostname.split('.').reverse(), y = b.hostname.split('.').reverse(); let n = 0;
+  while (n < x.length && n < y.length && x[n] === y[n]) n++;
+  return n >= 3;
+}
+const LINE_FASTEST = 12500;
 const ROUNDS = new Map();
 const UNKEPT = new Map();   // game -> { why, seat, path }: this browser was shown not to keep its files (kanban #6910)
 async function stillUnkept(no, here, fetcher, ms = 3000) {
@@ -31731,7 +31755,7 @@ async function lacks(checks, lookMs) {
   return row ? { seat: l.seat, path: row.path } : null;
 }
 
-function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUNDS, loads = LOADS, unkept = UNKEPT, now = () => Date.now(), giveUp = SEAT_TRIES, againMs = AGAIN_MS, ...rest }) {
+function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUNDS, loads = LOADS, unkept = UNKEPT, now = () => Date.now(), giveUp = SEAT_TRIES, againMs = AGAIN_MS, top = here, ...rest }) {
   const held = rounds.get(roundId), game = String(gameId).toLowerCase();
   for (const x of rounds.values()) if (x.game === game) x.left = x !== held;
   if (held && !(held.why && now() - held.whyAt > KEPT_AGAIN_MS)) return held;
@@ -31747,12 +31771,12 @@ function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUN
       const order = [...at.filter(have), ...at.filter((o) => came(o) > 0).sort((x, y) => came(y) - came(x)), ...(at.includes(here) ? [here] : []), ...at].filter((o, i, a) => a.indexOf(o) === i);
       const from = async (list, scriptsOnly) => {
         for (const seat of list) {
-          const t0 = now(); st.load = loadGame({ seat, gameId, listFrom: here, scriptsOnly, astc, loads, giveUp, ...rest });
+          const t0 = now(); st.load = loadGame({ seat, gameId, listFrom: here, scriptsOnly, astc, loads, giveUp, now, ...rest });
           if (!st.load) continue;
           const l = st.load; if (!l.ready && l.began === undefined) l.began = t0;
           await l.promise;
           if (l.dead) continue;
-          if (l.unkept === undefined) l.unkept = l.began === undefined ? 0 : now() - l.began;
+          if (l.unkept === undefined) { l.unkept = l.began === undefined ? 0 : now() - l.began; l.tookMs = l.movedMs * Math.min(1, l.bytes / (l.came || 1)); l.lineMs = l.bytes > LINE_FASTEST * l.tookMs ? null : l.tookMs; }   // a file cut and read anew: once
           return { seat, ms: l.unkept, bytes: l.bytes };
         }
         throw new Error('no seat of the round gave the files');
@@ -31765,8 +31789,8 @@ function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUN
       if (big.ms + js.ms > againMs) {
         let checked; st.big.check = new Promise((ok) => { checked = ok; }); const its = st.big;
         try {
-          const t0 = now(), end = new AbortController(), one = { gameId, listFrom: here, astc, giveUp, ...rest, loads: new Map(), sizes: false, ended: end.signal, page: st.big.page };   // the list it has: the check asks no seat for it
-          const twice = (async () => { for (const o of [{ seat: big.seat }, { seat: js.seat, scriptsOnly: true }]) if ((await loadGame({ ...one, ...o }).promise).dead) return o.seat; return true; })();
+          const t0 = now(), end = new AbortController(), one = { gameId, listFrom: here, astc, giveUp, now, ...rest, loads: new Map(), sizes: false, ended: end.signal, page: st.big.page };   // the list it has: the check asks no seat for it
+          const took2 = [], twice = (async () => { for (const o of [{ seat: big.seat }, { seat: js.seat, scriptsOnly: true }]) { const l = await loadGame({ ...one, ...o }).promise; if (l.dead) return o.seat; took2.push(l.movedMs); } return true; })();
           const all = await Promise.race([twice, new Promise((ok) => setTimeout(() => ok(false), againMs))]);
           if (all !== true) { st.big.unkept = big.ms; jsLoad.unkept = js.ms; }   // also in the next round nothing of it counts as kept
           if (typeof all === 'string') { for (const kind of ['', '#scripts']) loads.delete(`${id}@${all}${kind}`); throw new Error('the seat went away while its files were checked'); }
@@ -31779,10 +31803,11 @@ function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUN
             st.whyAt = now(); st.why = 'This browser does not keep the game\'s files (a private window, or its storage is full), and your connection is too slow to load them again in time. Open the game in a normal window, or free some storage and reload this page.';
             unkept.set(id, { why: st.why, seat: no.seat, path: no.path }); return st;
           }
-          st.big.unkept = 0; jsLoad.unkept = 0; its.late = 0; unkept.delete(id);
+          st.big.unkept = 0; jsLoad.unkept = 0; [st.big.tookMs, jsLoad.tookMs] = took2; its.late = 0; unkept.delete(id);
           st.keptMs = now() - t0;
         } finally { its.check = null; checked(); }
       }
+      const shared = at.every((o) => sameSite(top, o)), again = [st.big, jsLoad].map((l) => (shared ? l.tookMs : l.lineMs)); st.againMs = again.every(Number.isFinite) ? Math.max(1, again[0] + again[1]) : null;
       st.filesFrom = big.seat; st.load = null; st.ready = true;
     } catch { if (rounds.get(roundId) === st) rounds.delete(roundId); }
     return st;
@@ -31823,8 +31848,16 @@ function loadNumbers(state, samples = [], least = 0) {
 
 const LOAD_SCREEN_STEP_MS = 200;
 
+function loadStartWords(start) {
+  if (!start || !Number.isFinite(start.leftMs)) return '';
+  if (start.leftMs <= 0) return start.entered ? 'You are in. Your round is running.' : 'Your round is running - you join now.';
+  const s = Math.ceil(start.leftMs / 1000), t = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  if (start.entered) return `You are in. Your round starts in ${t}.`;
+  return start.late ? `This round is closing. Yours starts in ${t} - you join it by yourself.` : `Your round starts in ${t}.`;
+}
+
 const LOAD_STILL_MS = 45000;
-function loadScreen({ name, icon = () => null, waiting, there, back, doc = globalThis.document, now = () => Date.now(), every = (f, ms) => setInterval(f, ms), stop = (t) => clearInterval(t) }) {
+function loadScreen({ name, icon = () => null, waiting, there, back, starts = () => null, doc = globalThis.document, now = () => Date.now(), every = (f, ms) => setInterval(f, ms), stop = (t) => clearInterval(t) }) {
   let timer = null, ui = null, samples = [], percent = 0, told = null, sent = false, shut = null, far = 0, watched = false, still = { words: '', at: 0 };
   const el = (tag, cls, words = '') => { const e = doc.createElement(tag); e.className = cls; if (words) e.textContent = words; return e; };
   const say = (e, words) => { if (e.textContent !== words) e.textContent = words; };   // unchanged words are not written: a status line is read out when they are
@@ -31843,12 +31876,12 @@ function loadScreen({ name, icon = () => null, waiting, there, back, doc = globa
     bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', '100'); bar.append(el('i', ''));
     const nums = el('p', 'arena-load-nums'), mb = el('span', 'arena-load-mb'), speed = el('span', 'arena-load-speed'), left = el('span', 'arena-load-left');
     nums.append(mb, speed, left);
-    const stake = el('p', 'arena-load-stake'), said = el('p', 'arena-load-said'); said.setAttribute('role', 'status');
+    const when = el('p', 'arena-load-when'), stake = el('p', 'arena-load-stake'), said = el('p', 'arena-load-said'); said.setAttribute('role', 'status');
     const leave = el('button', 'arena-load-back', 'Back to the games'); leave.type = 'button';
     leave.onclick = () => { const stops = !!told && told.busy && !told.out && !sent; if (!stops) shut = told && told.key; close(); if (stops) back(); };
-    card.append(head, bar, nums, stake, said, leave); box.append(card); doc.body.append(box);
+    card.append(head, when, bar, nums, stake, said, leave); box.append(card); doc.body.append(box);
     if (leave.focus) leave.focus();
-    ui = { box, bar, nums, mb, speed, left, stake, said, leave };
+    ui = { box, when, bar, nums, mb, speed, left, stake, said, leave };
   };
   const numbers = (w, t) => {
     const loading = !!(w.files.load || w.files.big);
@@ -31871,11 +31904,13 @@ function loadScreen({ name, icon = () => null, waiting, there, back, doc = globa
     if (!ui) open();
     if (timer === null) timer = every(step, LOAD_SCREEN_STEP_MS);
     ui.nums.hidden = !files; ui.bar.hidden = !told.busy;
+    const start = told.busy ? starts() : null, startLine = loadStartWords(start);
+    say(ui.when, startLine); ui.when.hidden = !startLine;
     if (files) { watched = true; const draw = numbers(files, t); far = Math.max(far, 4 + percent * 0.76); draw(); ui.leave.hidden = false; say(ui.leave, 'Back to the games'); barAt(far); return; }
     const out = sent || told.out, words = told.busy ? told.words : told.words.replace(/ Tap to (try again|play the next round)\.$/, '');
     if (still.words !== words) still = { words, at: t };
     if (told.busy) far = Math.max(far, out || percent >= 100 ? 80 + 5 * (told.done || 0) : Math.min(4, 2 * (told.done || 0)));
-    say(ui.said, words); const late = out && told.busy && t - still.at >= LOAD_STILL_MS;
+    say(ui.said, startLine && start.late && words === start.instead ? '' : words); const late = out && told.busy && t - still.at >= LOAD_STILL_MS && !(start && start.entered && start.leftMs > 0);   // the wait for his start is no join that hangs (kanban #7557)
     say(ui.stake, late ? 'Your entry goes on, also while you look at the games. The game\u2019s tile tells you how it stands.' : !(told.stakeSats > 0) || !told.busy ? '' : `${out ? 'Your stake:' : 'You join and pay'} ${Number(told.stakeSats).toLocaleString('en-US')} sat${out ? '' : ' when it is loaded'}.`);
     ui.leave.hidden = out && told.busy && !late; say(ui.leave, late ? 'Show the games' : 'Back to the games');   // other words than the button that gives the tap up
     barAt(far);
@@ -31915,16 +31950,6 @@ const SCRIPTS_GAME = /^[0-9a-f]{64}$/;
 const SCRIPTS_ORIGIN = /^https?:\/\/[^/]+$/;
 
 const sharesWithFrames = (nav) => { try { return nav.userAgentData.brands.some((b) => b.brand === 'Chromium'); } catch { return false; } };
-
-function sameSite(here, origin) {
-  let a, b; try { a = new URL(here); b = new URL(origin); } catch { return false; }
-  if (a.protocol !== b.protocol) return false;
-  if (a.hostname === b.hostname) return true;
-  if ([a, b].some((u) => /^[\d.]+$|:/.test(u.hostname))) return false;
-  const x = a.hostname.split('.').reverse(), y = b.hostname.split('.').reverse(); let n = 0;
-  while (n < x.length && n < y.length && x[n] === y[n]) n++;
-  return n >= 3;
-}
 
 const tileReadGap = (quietMs) => (quietMs < 300e3 ? 60e3 : quietMs < 900e3 ? 120e3 : 300e3);
 
@@ -34997,6 +35022,31 @@ function lobbyRowNotOffered(r) {
   if (seating && seating.state !== 'named') return 'not seated';
   return null;
 }
+
+function rowMayBeSeated(row, nowMs = Date.now()) {
+  return !!row && !row.free && !!row.contract && row.phase === 'open' && row.signerNodesAgree >= row.needed && !!row.seating && row.seating.state === 'pending'
+    && Number(row.entryCloseMs) > Number(nowMs) && Number(seatingCloseMs(row.contract)) <= Number(nowMs);
+}
+const SEATED_ASK_MS = 3000;
+async function roundSeatedNow(row, { fetcher = fetch, ms = SEATED_ASK_MS } = {}) {
+  const anchor = tableAnchorOf(row.contract), seat = anchor ? toHex(anchor.anchorId) : row.id;
+  const at = new Map((row.said || []).filter((c) => c && c.counts).map((c) => [c.key, String(c.node).replace(/\/+$/, '')]));
+  const holds = async (base, role) => {
+    try {
+      const r = await fetcher(`${base}/seating?round=${seat}&role=${role}${anchor ? `&at=${row.id}` : ''}`, { cache: 'no-store', signal: AbortSignal.timeout(ms) });
+      return !!r && r.ok && !!(await r.json()).cert;
+    } catch { return false; }
+  };
+  let yes = 0, left = at.size;
+  if (!(row.needed > 0) || left < row.needed) return false;
+  return new Promise((done) => {   // the needed ones are enough: a slow seat holds nobody up
+    for (const base of at.values()) Promise.all([holds(base, 'game'), holds(base, 'settlement')]).then((x) => {
+      left -= 1; if (x.every(Boolean)) yes += 1;
+      if (yes >= row.needed) done(true); else if (yes + left < row.needed) done(false);
+    });
+  });
+}
+const rowAsSeated = (row) => ({ ...row, seating: { ...row.seating, state: 'named' }, joinable: row.phase === 'open' && row.signerNodesAgree >= row.needed });
 
 function unplayableWindowLine({ unoffered = [], offered = [], nowMs = Date.now(), periodMs = 0 } = {}) {
   const open = (xs) => xs.filter((r) => r && Number(r.entryCloseMs) > nowMs).sort((a, b) => Number(a.entryCloseMs) - Number(b.entryCloseMs));
@@ -39320,9 +39370,28 @@ function hostedPick(rows, { stakeSats, nowMs = Date.now(), minLeftMs = 0, waitin
   return open.find(fits) || open.find((r) => Number(r.entryCloseMs) === late);
 }
 
-function hostedEntryLead({ stakeSats, coming = false, headToHead = false, entersInGame = false, loadsAfter = false } = {}) {
+function hostedEntryLead({ stakeSats, coming = false, headToHead = false, entersInGame = false, loadsAfter = false, againMs = 0 } = {}) {
   if (!(Number(stakeSats) > 0) || headToHead || entersInGame) return 0;
-  return (coming ? 80000 : 45000) + (loadsAfter ? (coming ? 15000 : 30000) : 0);
+  return Math.max((coming ? 80000 : 45000) + (loadsAfter ? (coming ? 15000 : 30000) : 0), againMs > 0 ? (coming ? 70000 : 35000) + 1.5 * againMs : 0);
+}
+const HOSTED_MOST_LEAD_MS = 140000;
+const HOSTED_SLOW_WORDS = 'Your line is too slow to play this game with a stake: the game would not be loaded in time for any round. Nothing was paid.';
+const HOSTED_ARRIVING_WORDS = 'Your sats are still arriving - you join as soon as they are in.';
+const HOSTED_LEAVE_MS = 30000, HOSTED_LEAVE_NEEDS_MS = 50000;
+const HOSTED_LEAVE_REST_MS = 25000;
+const hostedLeaveAtMs = ({ startMs, startByMs, againMs = null }) => (againMs === null || !(Number(againMs) >= 0) ? -Infinity
+  : Math.min(Number(startMs) - HOSTED_LEAVE_MS, Number(startByMs) - HOSTED_LEAVE_NEEDS_MS, againMs > 0 ? Number(startMs) - 1.5 * againMs - HOSTED_LEAVE_REST_MS : Infinity));
+const HOSTED_STAY_WORDS = 'The game opens by itself shortly before the start.';
+function hostedStay({ leaveInMs, here = () => true, hidden = () => false, onChange = () => () => {}, now = Date.now, steady = () => performance.now(), every = (f, ms) => setInterval(f, ms), stop = (t) => clearInterval(t) }) {
+  return new Promise((done) => {
+    const d0 = now(), p0 = steady(); let timer = null, off = () => {}, over = false;
+    const look = () => {
+      if (over) return;
+      const why = !(Math.max(Math.abs(now() - d0), steady() - p0) < leaveInMs) ? 'time' : hidden() ? 'hidden' : !here() ? 'gone' : null;
+      if (why) { over = true; stop(timer); off(); done(why); }
+    };
+    timer = every(look, 250); off = onChange(look) || off; look(); if (over) { stop(timer); off(); }
+  });
 }
 function nextWindowWords(closes, nowMs = Date.now()) {
   const ends = (closes || []).map(Number).filter((t) => t > nowMs); if (!ends.length) return null;
@@ -40700,13 +40769,13 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          censusEndpoints: censusEndpoints, mergeNodes: mergeNodes,
          gatherHints: gatherHints, hintLobbySearch: hintLobbySearch, hintsOfAnswer: hintsOfAnswer, checkedAnnouncements: checkedAnnouncements, fetchAnnouncements: fetchAnnouncements, seatEndpointsOf: seatEndpointsOf, BOOTSTRAP_HINTS: BOOTSTRAP_HINTS, BOOTSTRAP_HINTS_AT: BOOTSTRAP_HINTS_AT, BOOTSTRAP_OPERATORS_NEEDED: BOOTSTRAP_OPERATORS_NEEDED,
          SIGNER_ANSWER_MS: SIGNER_ANSWER_MS,
-         lobbyOnePerKind: lobbyOnePerKind, phraseWalletEntries: phraseWalletEntries, forgetPhrase: forgetPhrase, clientCommittee: clientCommittee, roundAttestors: roundAttestors, clientSettlementSignerNodes: clientSettlementSignerNodes, checkedCensusFor: checkedCensusFor, tooOldFor: tooOldFor, newestCheckedCensus: newestCheckedCensus, federationStatus: federationStatus, approvalFacts: approvalFacts, approvalWords: approvalWords, depositFederation: depositFederation, withdrawFederation: withdrawFederation, safeFederation: safeFederation, custodySummary: custodySummary, custodySays: custodySays, entryWarnings: entryWarnings, warningsSay: warningsSay, federationStatuses: federationStatuses, moveSays: moveSays, migrateFromDraining: migrateFromDraining, MIGRATE_DUST_MSAT: MIGRATE_DUST_MSAT, migratePlayerWallet: migratePlayerWallet, evacuatePlayerWallet: evacuatePlayerWallet, movePlayerWallet: movePlayerWallet, moveCanMsat: moveCanMsat, swapQuote: swapQuote, swapForRound: swapForRound, swapPlayerWalletForRound: swapPlayerWalletForRound, ledgerFederations: ledgerFederations, rememberedInvite: rememberedInvite, federationSays: federationSays, loadSays: loadSays, alarmSays: alarmSays, loadRefusesDeposit: loadRefusesDeposit, pickFederation: pickFederation, moveOffer: moveOffer, FEDERATION_ALLOWS: FEDERATION_ALLOWS, federationIsKnown: federationIsKnown, knownFederation: knownFederation, guardianRowsOf: guardianRowsOf, federationConfirmed: federationConfirmed, confirmFederation: confirmFederation, forgetFederation: forgetFederation, confirmedFederations: confirmedFederations, inviteNamesFederation: inviteNamesFederation, lobbyKeepJoined: lobbyKeepJoined, lobbyRowsAt: lobbyRowsAt, lobbyKeepWhenUnanswered: lobbyKeepWhenUnanswered, lobbyRowOffered: lobbyRowOffered, lobbyRowNotOffered: lobbyRowNotOffered, unplayableWindowLine: unplayableWindowLine, fetchKeylessFederations: fetchKeylessFederations, keylessFundsLine: keylessFundsLine, gatewayUrlsOfView: gatewayUrlsOfView, settledWords: settledWords, onStorageFull: onStorageFull, inactiveFederations: inactiveFederations, nextRoundLine: nextRoundLine, inHoursMinutes: inHoursMinutes, lobbyStakeSats: lobbyStakeSats, SERIES_JOIN_LEAD_MS: SERIES_JOIN_LEAD_MS, FUNDED_JOIN_LEAD_MS: FUNDED_JOIN_LEAD_MS, JOIN_LEAD_MS: JOIN_LEAD_MS, createTrustedGuardianKeys: createTrustedGuardianKeys,
+         lobbyOnePerKind: lobbyOnePerKind, phraseWalletEntries: phraseWalletEntries, forgetPhrase: forgetPhrase, clientCommittee: clientCommittee, roundAttestors: roundAttestors, clientSettlementSignerNodes: clientSettlementSignerNodes, checkedCensusFor: checkedCensusFor, tooOldFor: tooOldFor, newestCheckedCensus: newestCheckedCensus, federationStatus: federationStatus, approvalFacts: approvalFacts, approvalWords: approvalWords, depositFederation: depositFederation, withdrawFederation: withdrawFederation, safeFederation: safeFederation, custodySummary: custodySummary, custodySays: custodySays, entryWarnings: entryWarnings, warningsSay: warningsSay, federationStatuses: federationStatuses, moveSays: moveSays, migrateFromDraining: migrateFromDraining, MIGRATE_DUST_MSAT: MIGRATE_DUST_MSAT, migratePlayerWallet: migratePlayerWallet, evacuatePlayerWallet: evacuatePlayerWallet, movePlayerWallet: movePlayerWallet, moveCanMsat: moveCanMsat, swapQuote: swapQuote, swapForRound: swapForRound, swapPlayerWalletForRound: swapPlayerWalletForRound, ledgerFederations: ledgerFederations, rememberedInvite: rememberedInvite, federationSays: federationSays, loadSays: loadSays, alarmSays: alarmSays, loadRefusesDeposit: loadRefusesDeposit, pickFederation: pickFederation, moveOffer: moveOffer, FEDERATION_ALLOWS: FEDERATION_ALLOWS, federationIsKnown: federationIsKnown, knownFederation: knownFederation, guardianRowsOf: guardianRowsOf, federationConfirmed: federationConfirmed, confirmFederation: confirmFederation, forgetFederation: forgetFederation, confirmedFederations: confirmedFederations, inviteNamesFederation: inviteNamesFederation, lobbyKeepJoined: lobbyKeepJoined, lobbyRowsAt: lobbyRowsAt, lobbyKeepWhenUnanswered: lobbyKeepWhenUnanswered, lobbyRowOffered: lobbyRowOffered, lobbyRowNotOffered: lobbyRowNotOffered, rowMayBeSeated: rowMayBeSeated, roundSeatedNow: roundSeatedNow, rowAsSeated: rowAsSeated, unplayableWindowLine: unplayableWindowLine, fetchKeylessFederations: fetchKeylessFederations, keylessFundsLine: keylessFundsLine, gatewayUrlsOfView: gatewayUrlsOfView, settledWords: settledWords, onStorageFull: onStorageFull, inactiveFederations: inactiveFederations, nextRoundLine: nextRoundLine, inHoursMinutes: inHoursMinutes, lobbyStakeSats: lobbyStakeSats, SERIES_JOIN_LEAD_MS: SERIES_JOIN_LEAD_MS, FUNDED_JOIN_LEAD_MS: FUNDED_JOIN_LEAD_MS, JOIN_LEAD_MS: JOIN_LEAD_MS, createTrustedGuardianKeys: createTrustedGuardianKeys,
          isLateJoinRound: isLateJoinRound, lateJoinTick: lateJoinTick, runTicksForEntry: runTicksForEntry, entryOpenUntilMs: entryOpenUntilMs, lateJoinLastEntryMs: lateJoinLastEntryMs, LATE_JOIN_JOIN_MS: LATE_JOIN_JOIN_MS,
          hostingOriginOf: hostingOriginOf, hostingOrigins: hostingOrigins, provenHostingOrigins: provenHostingOrigins,
          handoffHostedRound: handoffHostedRound, handoffRankKey: handoffRankKey, handoffHosters: handoffHosters, handoffPickHoster: handoffPickHoster, handoffProveAt: handoffProveAt, handoffCheck: handoffCheck, handoffMake: handoffMake, handoffEncode: handoffEncode, handoffDecode: handoffDecode, handoffPlayUrl: handoffPlayUrl, handoffBackOf: handoffBackOf, handoffReturnUrl: handoffReturnUrl, handoffReturned: handoffReturned, handoffNotice: handoffNotice, handoffResultLine: handoffResultLine, handoffSignedResult: handoffSignedResult, handoffLeaving: handoffLeaving, handoffRemember: handoffRemember, handoffRecordOf: handoffRecordOf, HANDOFF_NOTICE_MS: HANDOFF_NOTICE_MS, HANDOFF_AUTO_MS: HANDOFF_AUTO_MS, HANDOFF_AUTO_RUNNING_MS: HANDOFF_AUTO_RUNNING_MS, handoffNoticeTimes: handoffNoticeTimes, HANDOFF_VERSION: HANDOFF_VERSION, confirmUrl: confirmUrl, confirmRoundOf: confirmRoundOf, confirmCheck: confirmCheck, confirmWords: confirmWords, confirmAnswer: confirmAnswer, askedEntryVerdict: askedEntryVerdict, confirmOrderMost: confirmOrderMost, confirmCostSats: confirmCostSats, confirmAllowanceSet: confirmAllowanceSet, confirmAllowanceOf: confirmAllowanceOf, confirmAllowanceCovers: confirmAllowanceCovers, confirmAllowanceSpend: confirmAllowanceSpend, CONFIRM_ALLOWANCE_KEY: CONFIRM_ALLOWANCE_KEY, CONFIRM_PRICE_SCALE: CONFIRM_PRICE_SCALE, CONFIRM_KINDS: CONFIRM_KINDS, CONFIRM_REQUEST: CONFIRM_REQUEST, CONFIRM_ANSWER: CONFIRM_ANSWER, CONFIRM_READY: CONFIRM_READY,
          seatsClockOff: seatsClockOff, HANDOFF_PROBE_MS: HANDOFF_PROBE_MS, HANDOFF_HOSTER_GONE_MS: HANDOFF_HOSTER_GONE_MS, HANDOFF_ASKS_PER_MIN: HANDOFF_ASKS_PER_MIN, HANDOFF_FAIL_KEEP_MS: HANDOFF_FAIL_KEEP_MS, handoffReadyAt: handoffReadyAt, handoffNoneReady: handoffNoneReady, HANDOFF_LAST_MS: HANDOFF_LAST_MS, handoffStartByMs: handoffStartByMs, handoffUntilHosted: handoffUntilHosted, handoffPickAny: handoffPickAny, HANDOFF_ALONE_MS: HANDOFF_ALONE_MS, handoffPendingKeep: handoffPendingKeep, handoffPendingOf: handoffPendingOf, handoffPendingDone: handoffPendingDone, handoffMovedLine: handoffMovedLine, handoffWayBack: handoffWayBack, handoffSessionSecret: handoffSessionSecret, handoffSessionPkcs8: handoffSessionPkcs8, HANDOFF_SESSION_TAG: HANDOFF_SESSION_TAG, handoffReturnedVia: handoffReturnedVia, handoffRecordToResume: handoffRecordToResume, handoffRanksOf: handoffRanksOf, handoffFailover: handoffFailover, handoffHosterFetch: handoffHosterFetch, checkHostingReady: checkHostingReady,
          handoffEntersInGame: handoffEntersInGame,
-         hostedKinds: hostedKinds, tileSteps: tileSteps, tileWords: tileWords, notTakenWords: notTakenWords, tileTapFree: tileTapFree, hostedPick: hostedPick, hostedEntryLead: hostedEntryLead, HOSTED_LATE_WORDS: HOSTED_LATE_WORDS, HOSTED_MOVED_WORDS: HOSTED_MOVED_WORDS, HOSTED_GONE_WORDS: HOSTED_GONE_WORDS, meetLeftMs: meetLeftMs, rowSits: rowSits, readTableSits: readTableSits, tableCountsGap: tableCountsGap, nextTables: nextTables, TABLE_COUNTS_KEEP_MS: TABLE_COUNTS_KEEP_MS, TABLE_LEFT_MS: TABLE_LEFT_MS, nextWindowWords: nextWindowWords, loadGame: loadGame, loadRound: loadRound, loadScreen: loadScreen, takesAstc: takesAstc, loadsFirst: loadsFirst, loadWords: loadWords, versionTakesStake: versionTakesStake, hostedNoDay: hostedNoDay, hostedAutoJoin: hostedAutoJoin, hostedPlayLabel: hostedPlayLabel, confirmStakeStarted: confirmStakeStarted, dayRunOf: dayRunOf, hostedResult: hostedResult,
+         hostedKinds: hostedKinds, tileSteps: tileSteps, tileWords: tileWords, notTakenWords: notTakenWords, tileTapFree: tileTapFree, hostedPick: hostedPick, hostedEntryLead: hostedEntryLead, hostedLeaveAtMs: hostedLeaveAtMs, hostedStay: hostedStay, HOSTED_STAY_WORDS: HOSTED_STAY_WORDS, HOSTED_MOST_LEAD_MS: HOSTED_MOST_LEAD_MS, HOSTED_SLOW_WORDS: HOSTED_SLOW_WORDS, HOSTED_ARRIVING_WORDS: HOSTED_ARRIVING_WORDS, HOSTED_LATE_WORDS: HOSTED_LATE_WORDS, HOSTED_MOVED_WORDS: HOSTED_MOVED_WORDS, HOSTED_GONE_WORDS: HOSTED_GONE_WORDS, meetLeftMs: meetLeftMs, rowSits: rowSits, readTableSits: readTableSits, tableCountsGap: tableCountsGap, nextTables: nextTables, TABLE_COUNTS_KEEP_MS: TABLE_COUNTS_KEEP_MS, TABLE_LEFT_MS: TABLE_LEFT_MS, nextWindowWords: nextWindowWords, loadGame: loadGame, loadRound: loadRound, loadScreen: loadScreen, takesAstc: takesAstc, loadsFirst: loadsFirst, loadWords: loadWords, versionTakesStake: versionTakesStake, hostedNoDay: hostedNoDay, hostedAutoJoin: hostedAutoJoin, hostedPlayLabel: hostedPlayLabel, confirmStakeStarted: confirmStakeStarted, dayRunOf: dayRunOf, hostedResult: hostedResult,
          gameScripts: gameScripts, tileReadGap: tileReadGap, sharesWithFrames: sharesWithFrames, roundSeatsOf: roundSeatsOf, dayBoardStale: dayBoardStale, DAY_BOARD_KEPT_MS: DAY_BOARD_KEPT_MS, dayBoardsAhead: dayBoardsAhead,
          FRAME_BACK: FRAME_BACK, FRAME_FROM: FRAME_FROM, frameSpeaks: frameSpeaks, frameBackOf: frameBackOf, FRAME_NEXT: FRAME_NEXT, confirmWorkingWords: confirmWorkingWords, FRAME_SIZE: FRAME_SIZE, frameSizeOf: frameSizeOf, FRAME_UP: FRAME_UP, frameSaysUp: frameSaysUp, frameUpOf: frameUpOf, seatAnswers: seatAnswers, frameWatch: frameWatch,
          dayEntryOf: dayEntryOf, dayGameOf: dayGameOf, DAY_JOIN_LEAD_MS: DAY_JOIN_LEAD_MS, readDayBoards: readDayBoards, DAY_BOARD_WAIT_MS: DAY_BOARD_WAIT_MS, freshJoinTick: freshJoinTick, dayClockRefusal: dayClockRefusal,
