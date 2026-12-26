@@ -11348,8 +11348,8 @@ async function lineUpTo(r, max) {
 // ---- arena-client/src/chain-base-compiled.js
 const CHAIN_BASES = Object.freeze({
  "1060078b1d4458b32c47aa68279f2260ad8e731ae365ce3f22260dbdc92d7a15": {
-  "sha256": "0bcd6a9c71e24c7ca33ef4dbe3f4a9aac54c2b4b9dd87495a4643e22cf61ee8e",
-  "headers": 13697
+  "sha256": "4f60a1260dc7e18e3335ce549265880cbcfcda30e532de6113537e2b8fd405c8",
+  "headers": 14340
  }
 });
 
@@ -31649,6 +31649,44 @@ const loadsFirst = ({ name, version } = {}) => Object.prototype.hasOwnProperty.c
 
 const LOAD_STALL_MS = 30000;
 const RETRY_MS = 3000;
+const BESIDE_MS = 3000;
+const FIRST_MOST_MS = 10000;
+const BAD_MS = 60000;
+async function rightBytes(parts, path) { const h = await sha256Of(parts); return h === null || h === String(path).slice(-64); }
+async function sha256Of(parts) {
+  const subtle = globalThis.crypto && globalThis.crypto.subtle; if (!subtle) return null;
+  return [...new Uint8Array(await subtle.digest('SHA-256', await new Blob(parts).arrayBuffer()))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+function listElsewhere({ seats, gameId, clients, fetcher, besideMs = BESIDE_MS, stallMs = LOAD_STALL_MS, mostBytes = 24e6, ended }) {
+  return new Promise((done) => {
+    const queue = [...seats], open = new Set(); let tick = null;
+    const end = (html) => { clearInterval(tick); for (const x of open) x.stop.abort(); open.clear(); queue.length = 0; done(html); };
+    ended.addEventListener('abort', () => end(null), { once: true });
+    const next = () => { if (queue.length) ask(queue.shift()); else if (!open.size) end(null); };
+    const ask = async (seat) => {
+      const x = { stop: new AbortController(), heard: Date.now(), bytes: 0 }; open.add(x);
+      try {
+        const r = await fetcher(`${seat}/plugin?game=${gameId}&v=2`, { mode: 'cors', credentials: 'omit', signal: x.stop.signal }); if (!r.ok) throw new Error(`${r.status}`);
+        const body = r.body.getReader(), parts = [];
+        for (;;) {
+          const { done: whole, value } = await body.read(); if (whole) break;
+          if (!x.bytes) for (const o of open) if (o !== x && !o.bytes) { o.stop.abort(); open.delete(o); }
+          x.heard = Date.now(); x.bytes += value.byteLength; parts.push(value); if (x.bytes > mostBytes) throw new Error('too much');
+        }
+        for (const c of JSON.parse(await new Blob(parts).text()).clients || []) {
+          const b = Uint8Array.from(atob(String(c.body)), (ch) => ch.charCodeAt(0)), h = await sha256Of([b]);
+          if (h && clients.includes(h)) { if (open.has(x)) end(new TextDecoder().decode(b)); return; }
+        }
+        throw new Error('not the client the game names');
+      } catch { x.stop.abort(); if (open.delete(x)) next(); }
+    };
+    tick = setInterval(() => {
+      const quiet = (x) => Date.now() - x.heard; for (const x of [...open]) if (quiet(x) >= stallMs) { x.stop.abort(); open.delete(x); }
+      if (![...open].some((x) => quiet(x) < besideMs)) next();
+    }, Math.min(250, besideMs / 4));
+    next();
+  });
+}
 const LOADS = new Map();
 const LIST_WAIT_MS = 30000;
 const LIST_WAIT_MOST_MS = 60000;
@@ -31687,41 +31725,72 @@ const LOAD_SIZE_MS = 4000;
 const LOAD_SPEED_MS = 5000;
 const LOAD_GAP_MS = 2000;
 
-function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, astc = false, scriptsOnly = false, loads = LOADS, stallMs = LOAD_STALL_MS, retryMs = RETRY_MS, giveUp = Infinity, sizes = true, sizeMs = LOAD_SIZE_MS, ended = null, page = null, known = SIZES, now = () => Date.now(),
+function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, astc = false, scriptsOnly = false, loads = LOADS, stallMs = LOAD_STALL_MS, retryMs = RETRY_MS, giveUp = Infinity, sizes = true, sizeMs = LOAD_SIZE_MS, ended = null, page = null, known = SIZES, now = () => Date.now(), right = rightBytes, clients = [], others = [], besideMs = BESIDE_MS,
   pause = (ms) => new Promise((ok) => setTimeout(ok, ms)), doors = loads === LOADS ? LIST_DOORS : (loads.doors || (loads.doors = new Map())) }) {
   const clean = (x) => String(x || '').replace(/\/+$/, ''), origin = clean(seat), list0 = clean(listFrom), id = String(gameId || '').toLowerCase();
   if (!/^https?:\/\//.test(origin) || !/^https?:\/\//.test(list0) || !/^[0-9a-f]{64}$/.test(id)) return null;
   const held = `${id}@${origin}${scriptsOnly ? '#scripts' : ''}`;
   if (loads.has(held)) return loads.get(held);
-  const load = { gameId: id, seat: origin, bytes: 0, total: 0, files: 0, count: 0, ready: false, dead: false, tries: 0, promise: null, rows: [], after: [], came: 0, asking: false, movedMs: 0 };
+  const load = { gameId: id, seat: origin, bytes: 0, total: 0, files: 0, count: 0, ready: false, dead: false, tries: 0, promise: null, rows: [], after: [], came: 0, asking: false, movedMs: 0, dry: 0, firstMs: 0, gone: '' };
+  const cut = new AbortController(); let heard = 0, asked = 0;   // when a byte came last, when this file was asked for
+  if (ended) { if (ended.aborted) cut.abort(); else ended.addEventListener('abort', () => cut.abort(), { once: true }); }
+  load.end = () => { if (load.ready) return; load.dead = true; if (loads.get(held) === load) loads.delete(held); cut.abort(); };
+  load.quiet = () => (heard ? Date.now() - heard : null);
   loads.set(held, load); sizesRead(known);
   const read = async (url, onBytes, anew) => {
-    const stop = new AbortController(); let timer = null, seen = 0; if (ended) ended.addEventListener('abort', () => stop.abort(), { once: true });
+    const stop = new AbortController(); let timer = null, seen = 0; if (cut.signal.aborted) stop.abort(); else cut.signal.addEventListener('abort', () => stop.abort(), { once: true });
     let last = now(); const beat = () => { const t = now(); load.movedMs += Math.min(Math.max(0, t - last), LOAD_GAP_MS); last = t; };
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), stallMs); };
     try {
       arm(); { const h = HEADS.get(url); if (h) h.abort(); }
       const r = await fetcher(url, { mode: 'cors', cache: anew ? 'reload' : 'force-cache', credentials: 'omit', signal: stop.signal }); beat();
-      if (!r.ok) throw Object.assign(new Error(`${r.status}`), { refused: true, status: r.status, retryAfter: r.headers && r.headers.get('retry-after') });
+      if (!r.ok) throw Object.assign(new Error(`${r.status}`), { refused: true, wrong: r.status === 404 || r.status === 410, status: r.status, retryAfter: r.headers && r.headers.get('retry-after') });
       const size = Number(r.headers.get('content-length')) || 0, parts = [], body = r.body.getReader(); onBytes(0, size);
       for (;;) { arm(); const { done, value } = await body.read(); beat(); if (done) break; parts.push(value); seen += value.byteLength; onBytes(seen, size); }
       return parts;
     } finally { clearTimeout(timer); }
   };
-  const untilRead = async (url, onBytes, most = Infinity, once = read) => {
+  const untilRead = async (url, onBytes, most = Infinity, once = read, over = () => false) => {
     for (let dry = 0, anew = false; ;) {
-      if (ended && ended.aborted) return null;   // ended in the pause before this try: nothing more goes over the line
+      if (cut.signal.aborted || over()) return null;   // ended in the pause before this try: nothing more goes over the line
       let moved = false;
       try { return await once(url, (seen, size) => { if (seen > 0) moved = true; onBytes(seen, size); }, anew); } catch (e) {
-        if (ended && ended.aborted) return null;
+        if (cut.signal.aborted) return null;
         anew = !!(e && e.refused); if (anew) load.refused = true;
-        load.tries += 1; onBytes(0, 0); dry = moved ? 0 : dry + 1;
+        load.tries += 1; onBytes(0, 0); dry = moved ? 0 : dry + 1; load.dry = dry;
+        if (e && e.wrong && most < Infinity) { load.gone = String(e.message); return null; }
         if (dry >= most) return null;
         await pause((e && e.waitMs) || retryMs);
       }
     }
   };
-  const listRead = (url, onBytes, anew) => askList(url, async (again) => new TextDecoder().decode(await new Blob(await read(url, onBytes, anew || again)).arrayBuffer()), { now, doors });
+  const listRead = (url, onBytes, anew) => askList(url, async (again) => {
+    const parts = await read(url, onBytes, anew || again), h = clients.length ? await sha256Of(parts) : null;
+    if (h && !clients.includes(h)) throw Object.assign(new Error('not the client the game names'), { refused: true });
+    return new TextDecoder().decode(await new Blob(parts).arrayBuffer());
+  }, { now, doors });
+  const pages = loads.pages || (loads.pages = new Map()), asks = loads.pageAsks || (loads.pageAsks = new Map());
+  const listed = async () => {
+    if (pages.has(id)) return pages.get(id);
+    let got = null, mine = null; const t0 = Date.now(), own = untilRead(`${list0}/hosting/client?game=${id}`, () => {}, Infinity, listRead, () => got !== null);
+    const elsewhere = async () => {
+      while (got === null && !cut.signal.aborted && !load.tries && Date.now() - t0 < besideMs) await new Promise((ok) => setTimeout(ok, Math.min(100, besideMs / 4)));
+      while (got === null && !cut.signal.aborted) {
+        if (!asks.has(id)) {
+          const a = { waits: 0, stop: new AbortController() }; asks.set(id, a);
+          a.said = listElsewhere({ seats: others, gameId: id, clients, fetcher, besideMs, stallMs, ended: a.stop.signal }).finally(() => { if (asks.get(id) === a) asks.delete(id); });
+        }
+        mine = asks.get(id); mine.waits += 1; const html = await mine.said; if (html !== null) return html; mine = null;
+        await pause(LIST_WAIT_MS);
+      }
+      return new Promise(() => {});   // the own seat's has come
+    };
+    const leave = () => { const a = mine; mine = null; if (a && !(a.waits -= 1)) { if (asks.get(id) === a) asks.delete(id); a.stop.abort(); } };
+    cut.signal.addEventListener('abort', leave, { once: true });
+    got = await (clients.length && others.length ? Promise.race([own, elsewhere()]) : own); leave();
+    if (got !== null && clients.length) pages.set(id, got);
+    return got;
+  };
   const askSizes = (reading) => {
     const wanted = new Map();
     for (const row of [...load.rows, ...load.after]) if (!row.size && row.path !== reading) wanted.set(row.path, [...(wanted.get(row.path) || []), row]);
@@ -31736,24 +31805,27 @@ function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, a
     })).then(() => { load.asking = false; });
   };
   load.promise = (async () => {
-    const html = load.page = page || await untilRead(`${list0}/hosting/client?game=${id}`, () => {}, Infinity, listRead);
+    const html = load.page = page || await listed();
     if (html === null) throw new Error('the load was ended before its list came');
     const own = scriptsOf(html), list = scriptsOnly ? nearOf(html) : prefetchListOf(html, { astc }).filter((x) => !own.includes(x)); load.count = list.length;
     load.rows = list.map((path) => ({ path, size: sizes ? known.get(path) || 0 : 0, got: 0, done: false }));
     load.after = scriptsOnly ? [] : nearOf(html).map((path) => ({ path, size: sizes ? known.get(path) || 0 : 0 }));
     let before = 0;
+    const whole = async (url, onBytes, anew) => { asked = Date.now(); if (!heard) heard = asked; const parts = await read(url, onBytes, anew); if (right && !(await right(parts, url))) throw Object.assign(new Error('other bytes than its name says'), { refused: true, wrong: true }); return parts; };
     for (const [i, p] of list.entries()) {
       const row = load.rows[i];
       let last = 0;
       const getting = untilRead(origin + p, (seen, size) => {
-        load.came += Math.max(0, seen - last); last = seen;
+        load.came += Math.max(0, seen - last);
+        if (seen > last) { heard = Date.now(); load.dry = 0; if (!last) load.firstMs = loads.firstMs = Math.max(load.firstMs, heard - asked); }
+        last = seen;
         if (size) { row.size = size; sizeKeep(known, p, size); }
         row.got = Math.max(row.got, row.size ? Math.min(seen, row.size) : seen);
         load.bytes = before + seen; load.total = Math.max(load.total, before + Math.max(size, seen));
-      }, giveUp);
+      }, giveUp, whole);
       if (i === 0 && sizes) askSizes(p);   // after the first file is asked for, so nothing stands before it; its own answer names its size
       const got = await getting;
-      if (!got) { load.dead = true; loads.delete(held); return load; }
+      if (!got) { load.dead = true; if (loads.get(held) === load) loads.delete(held); return load; }
       row.size = row.size || last; row.got = row.size; row.done = true;
       before += last; load.bytes = before; load.files += 1;
     }
@@ -31800,11 +31872,11 @@ async function lacks(checks, lookMs) {
   return row ? { seat: l.seat, path: row.path } : null;
 }
 
-function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUNDS, loads = LOADS, unkept = UNKEPT, now = () => Date.now(), giveUp = SEAT_TRIES, againMs = AGAIN_MS, top = here, ...rest }) {
+function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUNDS, loads = LOADS, unkept = UNKEPT, now = () => Date.now(), giveUp = SEAT_TRIES, againMs = AGAIN_MS, top = here, besideMs = BESIDE_MS, ...rest }) {
   const held = rounds.get(roundId), game = String(gameId).toLowerCase();
   for (const x of rounds.values()) if (x.game === game) x.left = x !== held;
   if (held && !(held.why && now() - held.whyAt > KEPT_AGAIN_MS)) return held;
-  const st = { game, left: false, ready: false, load: null, big: null, filesFrom: null, why: '' }, stay = () => { if (st.left) throw new Error('another round is asked for'); };
+  const st = { game, left: false, ready: false, load: null, big: null, filesFrom: null, host: null, why: '' }, stay = () => { if (st.left) throw new Error('another round is asked for'); };
   rounds.set(roundId, st);
   st.promise = (async () => {
     try {
@@ -31814,21 +31886,37 @@ function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUN
       const id = String(gameId).toLowerCase(), have = (o) => { const l = loads.get(`${id}@${o}`); return !!(l && l.ready); };
       const came = (o) => { const l = loads.get(`${id}@${o}`); return l && !l.ready && !l.dead ? l.came || 0 : 0; };
       const order = [...at.filter(have), ...at.filter((o) => came(o) > 0).sort((x, y) => came(y) - came(x)), ...(at.includes(here) ? [here] : []), ...at].filter((o, i, a) => a.indexOf(o) === i);
-      const from = async (list, scriptsOnly) => {
-        for (const seat of list) {
-          const t0 = now(); st.load = loadGame({ seat, gameId, listFrom: here, scriptsOnly, astc, loads, giveUp, now, ...rest });
-          if (!st.load) continue;
-          const l = st.load; if (!l.ready && l.began === undefined) l.began = t0;
-          await l.promise;
-          if (l.dead) continue;
-          if (l.unkept === undefined) { l.unkept = l.began === undefined ? 0 : now() - l.began; l.tookMs = l.movedMs * Math.min(1, l.bytes / (l.came || 1)); l.lineMs = l.bytes > LINE_FASTEST * l.tookMs ? null : l.tookMs; }   // a file cut and read anew: once
-          return { seat, ms: l.unkept, bytes: l.bytes };
+      const bad = loads.bad || (loads.bad = new Map()), isBad = (o) => bad.get(`${id}@${o}`) > Date.now(), setBad = (o) => bad.set(`${id}@${o}`, Date.now() + BAD_MS);
+      const from = async (list, scriptsOnly, page = null) => {
+        let queue = [...list.filter((o) => !isBad(o)), ...list.filter(isBad)], open = [], wake = () => {}; st.load = null;
+        const patience = (l) => Math.min(Math.max(besideMs, Math.min(FIRST_MOST_MS, 2 * Math.max(l.firstMs, loads.firstMs || 0)), l.movedMs), Math.max(besideMs, rest.stallMs || LOAD_STALL_MS)), silent = (l) => l.quiet() !== null && l.quiet() >= patience(l);
+        const drop = (l) => { if (!l.came) setBad(l.seat); l.users -= 1; if (!l.users) l.end(); };
+        const ask = () => {
+          const at0 = Math.max(0, queue.findIndex((o) => { const l = loads.get(`${id}@${o}${scriptsOnly ? '#scripts' : ''}`); return l && l.came > 0; })), [seat] = queue.splice(open.length ? at0 : 0, 1);
+          const t0 = now(), l = loadGame({ seat, gameId, listFrom: here, scriptsOnly, astc, loads, giveUp, now, besideMs, others: at.filter((o) => o !== here), ...rest, ...(page ? { page } : {}) });
+          if (!l) return;
+          if (!l.ready && l.began === undefined) l.began = t0;
+          l.users = (l.users || 0) + 1; open.push(l); if (!st.load) st.load = l;
+          l.promise.then(() => wake(), (e) => { l.dead = true; l.failed = e; wake(); });
+        };
+        for (;;) {
+          for (const l of open) { if (l.dead) { if (l.failed) throw l.failed; setBad(l.seat); } else if (l.page) page = l.page; }
+          open = open.filter((l) => !l.dead);
+          const l = open.find((x) => x.ready) || (open.length > 1 ? open.find((x) => x.came > 0 && !silent(x)) : null);
+          if (l && open.length > 1) { for (const x of open) if (x !== l) { drop(x); queue.push(x.seat); } open = [l]; }
+          if (open.length && !open.includes(st.load)) st.load = l || open[0];
+          if (l && l.ready) {
+            if (l.unkept === undefined) { l.unkept = l.began === undefined ? 0 : now() - l.began; l.tookMs = l.movedMs * Math.min(1, l.bytes / (l.came || 1)); l.lineMs = l.bytes > LINE_FASTEST * l.tookMs ? null : l.tookMs; }   // a file cut and read anew: once
+            bad.delete(`${id}@${l.seat}`); return { seat: l.seat, ms: l.unkept, bytes: l.bytes };
+          }
+          if (!open.length && !queue.length) { await new Promise((ok) => setTimeout(ok, rest.retryMs || RETRY_MS)); throw new Error('no seat of the round gave the files'); }
+          if (queue.length && open.every((x) => silent(x) || x.dry > 0) && !(open.length && scriptsOnly && st.left)) { ask(); continue; }
+          let timer; await new Promise((ok) => { wake = ok; timer = setTimeout(ok, Math.min(100, besideMs / 4)); }); clearTimeout(timer);
         }
-        throw new Error('no seat of the round gave the files');
       };
       const big = await from(order, false);
       st.big = st.load; stay();
-      const js = await from(at, true), jsLoad = st.load; stay();
+      const js = await from([...at.slice(0, 1), ...at.slice(1).filter(have), ...at.slice(1).filter((o) => !have(o))], true, st.big.page), jsLoad = st.load; stay();
       if (st.big.check) { await st.big.check; stay(); const said = unkept.get(id); if (said) { st.whyAt = now(); st.why = said.why; return st; } }
       if (st.big.unkept === 0) big.ms = 0;
       if (big.ms + js.ms > againMs) {
@@ -31853,7 +31941,7 @@ function loadRound({ roundId, gameId, here, hosters, astc = false, rounds = ROUN
         } finally { its.check = null; checked(); }
       }
       const shared = at.every((o) => sameSite(top, o)), again = [st.big, jsLoad].map((l) => (shared ? l.tookMs : l.lineMs)); st.againMs = again.every(Number.isFinite) ? Math.max(1, again[0] + again[1]) : null;
-      st.filesFrom = big.seat; st.load = null; st.ready = true;
+      st.filesFrom = big.seat; st.host = js.seat; st.load = null; st.ready = true;
     } catch { if (rounds.get(roundId) === st) rounds.delete(roundId); }
     return st;
   })();
@@ -39194,10 +39282,11 @@ function handoffRemember(store, rec) {
   return rec;
 }
 
-function handoffRecordToResume(store, { nowMs = Date.now() } = {}) {
+function handoffRecordToResume(store, opts = {}) { return handoffRecordsToResume(store, opts)[0] || null; }
+function handoffRecordsToResume(store, { nowMs = Date.now() } = {}) {
   const live = handoffReadAll(store).filter((r) => r && handoffHex(r.round, 32) && !r.returned && Array.isArray(r.sent) && r.sent.length
     && Array.isArray(r.hosters) && r.hosters.length && Number(nowMs) <= Number(r.expires));
-  return live.sort((a, b) => Math.max(...b.sent.map((x) => Number(x.atMs) || 0)) - Math.max(...a.sent.map((x) => Number(x.atMs) || 0)))[0] || null;
+  return live.sort((a, b) => Math.max(...b.sent.map((x) => Number(x.atMs) || 0)) - Math.max(...a.sent.map((x) => Number(x.atMs) || 0)));
 }
 
 const handoffRecordOf = (store, round) => handoffReadAll(store).find((r) => r && r.round === handoffHex(round, 32)) || null;
@@ -40853,7 +40942,7 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          isLateJoinRound: isLateJoinRound, lateJoinTick: lateJoinTick, runTicksForEntry: runTicksForEntry, entryOpenUntilMs: entryOpenUntilMs, lateJoinLastEntryMs: lateJoinLastEntryMs, LATE_JOIN_JOIN_MS: LATE_JOIN_JOIN_MS,
          hostingOriginOf: hostingOriginOf, hostingOrigins: hostingOrigins, provenHostingOrigins: provenHostingOrigins,
          handoffHostedRound: handoffHostedRound, handoffRankKey: handoffRankKey, handoffHosters: handoffHosters, handoffPickHoster: handoffPickHoster, handoffProveAt: handoffProveAt, handoffCheck: handoffCheck, handoffMake: handoffMake, handoffEncode: handoffEncode, handoffDecode: handoffDecode, handoffPlayUrl: handoffPlayUrl, handoffBackOf: handoffBackOf, handoffReturnUrl: handoffReturnUrl, handoffReturned: handoffReturned, handoffNotice: handoffNotice, handoffResultLine: handoffResultLine, handoffSignedResult: handoffSignedResult, handoffLeaving: handoffLeaving, handoffRemember: handoffRemember, handoffRecordOf: handoffRecordOf, HANDOFF_NOTICE_MS: HANDOFF_NOTICE_MS, HANDOFF_AUTO_MS: HANDOFF_AUTO_MS, HANDOFF_AUTO_RUNNING_MS: HANDOFF_AUTO_RUNNING_MS, handoffNoticeTimes: handoffNoticeTimes, HANDOFF_VERSION: HANDOFF_VERSION, confirmUrl: confirmUrl, confirmRoundOf: confirmRoundOf, confirmCheck: confirmCheck, confirmWords: confirmWords, confirmAnswer: confirmAnswer, askedEntryVerdict: askedEntryVerdict, confirmOrderMost: confirmOrderMost, confirmCostSats: confirmCostSats, confirmAllowanceSet: confirmAllowanceSet, confirmAllowanceOf: confirmAllowanceOf, confirmAllowanceCovers: confirmAllowanceCovers, confirmAllowanceSpend: confirmAllowanceSpend, CONFIRM_ALLOWANCE_KEY: CONFIRM_ALLOWANCE_KEY, CONFIRM_PRICE_SCALE: CONFIRM_PRICE_SCALE, CONFIRM_KINDS: CONFIRM_KINDS, CONFIRM_REQUEST: CONFIRM_REQUEST, CONFIRM_ANSWER: CONFIRM_ANSWER, CONFIRM_READY: CONFIRM_READY,
-         seatsClockOff: seatsClockOff, HANDOFF_PROBE_MS: HANDOFF_PROBE_MS, HANDOFF_HOSTER_GONE_MS: HANDOFF_HOSTER_GONE_MS, HANDOFF_ASKS_PER_MIN: HANDOFF_ASKS_PER_MIN, HANDOFF_FAIL_KEEP_MS: HANDOFF_FAIL_KEEP_MS, handoffReadyAt: handoffReadyAt, handoffNoneReady: handoffNoneReady, HANDOFF_LAST_MS: HANDOFF_LAST_MS, handoffStartByMs: handoffStartByMs, handoffUntilHosted: handoffUntilHosted, handoffPickAny: handoffPickAny, HANDOFF_ALONE_MS: HANDOFF_ALONE_MS, handoffPendingKeep: handoffPendingKeep, handoffPendingOf: handoffPendingOf, handoffPendingDone: handoffPendingDone, handoffMovedLine: handoffMovedLine, handoffWayBack: handoffWayBack, handoffSessionSecret: handoffSessionSecret, handoffSessionPkcs8: handoffSessionPkcs8, HANDOFF_SESSION_TAG: HANDOFF_SESSION_TAG, handoffReturnedVia: handoffReturnedVia, handoffRecordToResume: handoffRecordToResume, handoffRanksOf: handoffRanksOf, handoffFailover: handoffFailover, handoffHosterFetch: handoffHosterFetch, checkHostingReady: checkHostingReady,
+         seatsClockOff: seatsClockOff, HANDOFF_PROBE_MS: HANDOFF_PROBE_MS, HANDOFF_HOSTER_GONE_MS: HANDOFF_HOSTER_GONE_MS, HANDOFF_ASKS_PER_MIN: HANDOFF_ASKS_PER_MIN, HANDOFF_FAIL_KEEP_MS: HANDOFF_FAIL_KEEP_MS, handoffReadyAt: handoffReadyAt, handoffNoneReady: handoffNoneReady, HANDOFF_LAST_MS: HANDOFF_LAST_MS, handoffStartByMs: handoffStartByMs, handoffUntilHosted: handoffUntilHosted, handoffPickAny: handoffPickAny, HANDOFF_ALONE_MS: HANDOFF_ALONE_MS, handoffPendingKeep: handoffPendingKeep, handoffPendingOf: handoffPendingOf, handoffPendingDone: handoffPendingDone, handoffMovedLine: handoffMovedLine, handoffWayBack: handoffWayBack, handoffSessionSecret: handoffSessionSecret, handoffSessionPkcs8: handoffSessionPkcs8, HANDOFF_SESSION_TAG: HANDOFF_SESSION_TAG, handoffReturnedVia: handoffReturnedVia, handoffRecordToResume: handoffRecordToResume, handoffRecordsToResume: handoffRecordsToResume, handoffRanksOf: handoffRanksOf, handoffFailover: handoffFailover, handoffHosterFetch: handoffHosterFetch, checkHostingReady: checkHostingReady,
          handoffEntersInGame: handoffEntersInGame,
          hostedKinds: hostedKinds, tileSteps: tileSteps, tileWords: tileWords, notTakenWords: notTakenWords, tileTapFree: tileTapFree, hostedPick: hostedPick, hostedEntryLead: hostedEntryLead, hostedLeaveAtMs: hostedLeaveAtMs, hostedStay: hostedStay, HOSTED_STAY_WORDS: HOSTED_STAY_WORDS, HOSTED_MOST_LEAD_MS: HOSTED_MOST_LEAD_MS, HOSTED_SLOW_WORDS: HOSTED_SLOW_WORDS, HOSTED_ARRIVING_WORDS: HOSTED_ARRIVING_WORDS, HOSTED_LATE_WORDS: HOSTED_LATE_WORDS, HOSTED_MOVED_WORDS: HOSTED_MOVED_WORDS, HOSTED_GONE_WORDS: HOSTED_GONE_WORDS, meetLeftMs: meetLeftMs, rowSits: rowSits, readTableSits: readTableSits, tableCountsGap: tableCountsGap, nextTables: nextTables, TABLE_COUNTS_KEEP_MS: TABLE_COUNTS_KEEP_MS, TABLE_LEFT_MS: TABLE_LEFT_MS, nextWindowWords: nextWindowWords, loadGame: loadGame, loadRound: loadRound, loadScreen: loadScreen, takesAstc: takesAstc, loadsFirst: loadsFirst, loadWords: loadWords, versionTakesStake: versionTakesStake, hostedNoDay: hostedNoDay, hostedAutoJoin: hostedAutoJoin, hostedPlayLabel: hostedPlayLabel, confirmStakeStarted: confirmStakeStarted, dayRunOf: dayRunOf, hostedResult: hostedResult,
          gameScripts: gameScripts, tileReadGap: tileReadGap, sharesWithFrames: sharesWithFrames, roundSeatsOf: roundSeatsOf, dayBoardStale: dayBoardStale, DAY_BOARD_KEPT_MS: DAY_BOARD_KEPT_MS, dayBoardsAhead: dayBoardsAhead,
