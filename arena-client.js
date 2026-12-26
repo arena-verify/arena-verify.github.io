@@ -14009,6 +14009,12 @@ function majorityThenGrace(promises, graceMs) {
   });
 }
 const keptChains = new Map();     // network:explorer -> [{ at, chain, firstHeight }], newest last
+const censusNetwork = new WeakMap();   // a checked census's entries -> its network (hex)
+function checkedTipFor(entries) {
+  const net = entries && typeof entries === 'object' ? censusNetwork.get(entries) : null; let tip = null;
+  if (net) for (const [key, list] of keptChains) if (key.startsWith(net + ':')) for (const k of list) tip = Math.max(tip ?? 0, k.firstHeight + k.chain.headers.length - 1);
+  return tip;
+}
 const keptCensus = new Map();     // round's census root -> evidence
 const keptTooOld = new Map();     // round's census root -> the nodes a seat left out for their protocol version
 const seatedRoots = new Set();   // kanban #4252: census roots a checked seating certificate seated a round on (newestCheckedCensus prefers these)
@@ -14479,6 +14485,7 @@ async function clientCommittee(roundIdHex, contract, nodes, { curve, fetcher = f
   else if (evidence.from !== 'kept') storeCensus(toHex(contract.censusRoot), evidence.entries, keptTooOld.get(toHex(contract.censusRoot)) || []);
   keptChecked.set(toHex(contract.censusRoot), got.checkedCensus ? { ...got.checkedCensus, height: Number(contract.censusHeight), bondMin: typeof contract.bondMinSats === 'bigint' ? contract.bondMinSats : null,
     floor: (() => { try { return bondMinDefaultSats(networkOf(contract.networkId) || 'mainnet'); } catch { return null; } })() } : got.checkedCensus);   // kanban #4252
+  if (got.checkedCensus && got.checkedCensus.entries) censusNetwork.set(got.checkedCensus.entries, toHex(contract.networkId));
   try { noteAdverts(got.checkedCensus && got.checkedCensus.entries); } catch { /* nothing noted */ }
   const checkAbsence = async () => {
     const rootHex = toHex(contract.censusRoot);
@@ -29143,6 +29150,7 @@ class Client {
     this.peerLinks = new Map();   // base -> { sock, said, opening }
     this.peerJoins = [];
     this.homeKey = null;           // the home seat's key, once Client.at proved it
+    this.lockSeats = null;         // kanban #7627: the round's drawn committees at every address known, [[{ node, at }]] (setLockSeats)
     this.roundSeats = null;        // kanban #5990: a free round's drawn committees (roundSeatsOf), so its entry waits for them alone
     this.homeSeated = null;        // kanban #5956: whether the home seat is one of the seated keys Client.at was handed (null: not known)
     this.published = [];          // { bytes, through } per accepted batch
@@ -29255,25 +29263,38 @@ class Client {
     const needed = this.stakeLock.needed;
     const kinds = [{ door: 'lock', fields: this.stakeLock.fields, key: 'lockHanded' }];
     if (this.stakeLock.feeLock) kinds.push({ door: 'fee-lock', fields: this.stakeLock.feeLock.fields, key: 'feeLockHanded' });
-    const took = new Map(kinds.map((k) => [k.door, new Set()]));
+    const took = this.lockTook = new Map(kinds.map((k) => [k.door, new Set()]));
+    const unheard = this.lockUnheard = new Set(kinds.flatMap((k) => nodes.map((n) => `${k.door} ${n}`)));
     const until = Math.max(Date.now() + LOCK_HAND_MS, Number(this.stakeLock.handUntilMs || 0));
-    for (let pause = 300; ; pause = Math.min(pause * 2, 3000)) {
-      await Promise.all(kinds.map(async (k) => {
-        const left = nodes.filter((n) => !took.get(k.door).has(n));
-        if (!left.length) return;
-        const r = await handLock({ entryId: mine, fields: k.fields, nodes: left, needed: 0, door: k.door });
-        for (const s of r.said) if (s.status === 201) took.get(k.door).add(s.node);
-        this[k.key] = { ok: took.get(k.door).size >= needed, committed: took.get(k.door).size, needed, said: r.said };
-      }));
-      if (this.lockHanded && this.lockHanded.ok && !this.lockCommittedSaid && typeof this.stakeLock.onCommitted === 'function') {
-        this.lockCommittedSaid = true;
-        try { this.stakeLock.onCommitted(mine); } catch { /* the page's bookkeeping, not the signer node's */ }
+    this.lockSettled = () => {
+      if (this.lockCommittedSaid || !this.locksHeld() || typeof this.stakeLock.onCommitted !== 'function') return;
+      this.lockCommittedSaid = true;
+      try { this.stakeLock.onCommitted(mine); } catch { /* the page's bookkeeping, not the signer node's */ }
+    };
+    await Promise.all(kinds.flatMap((k) => { let pass = 0, said = []; return nodes.map(async (node) => {
+      for (let pause = 300, n = 1; ; pause = Math.min(pause * 2, 3000), n++) {
+        const r = await handLock({ entryId: mine, fields: k.fields, nodes: [node], needed: 0, door: k.door });
+        if (r.committed) took.get(k.door).add(node);
+        unheard.delete(`${k.door} ${node}`);
+        if (n > pass) { pass = n; said = []; }
+        if (n === pass) said.push(...r.said);
+        this[k.key] = { ok: took.get(k.door).size >= needed, committed: took.get(k.door).size, needed, said };
+        this.lockSettled();
+        if (r.committed || refused || Date.now() >= until) return;
+        await this.sleep(pause);
       }
-      if (refused || kinds.every((k) => took.get(k.door).size >= nodes.length) || Date.now() >= until) break;
-      await this.sleep(pause);
-    }
+    }); }));
     return { lock: this.lockHanded, feeLock: this.feeLockHanded };
   }
+
+  locksHeld() {
+    const doors = this.lockTook ? [...this.lockTook.values()] : [], needed = Number(this.stakeLock && this.stakeLock.needed) || 1;
+    if (!doors.length) return false;
+    if (Array.isArray(this.lockSeats) && this.lockSeats.length && this.lockSeats.every((c) => c.filter((x) => doors.every((d) => x.at.some((u) => d.has(u)))).length >= needed)) return true;
+    return !this.lockUnheard.size && this.lockTook.get('lock').size >= needed;
+  }
+
+  setLockSeats(seats) { this.lockSeats = seats; if (this.lockSettled) this.lockSettled(); }
 
   #sayOn(sock, message) {
     if (!sock || sock !== this.sock || sock.readyState !== 1) return Promise.resolve('error there is no socket');
@@ -29881,7 +29902,7 @@ class Client {
     this.homeHolds = this.published.length;
     if (this.peers.length) this.pumpPeers();
     this.#wakeMarks();
-    return { batch: b, bytes, answer, accepted: Number(answer) };
+    return { batch: b, bytes, answer, accepted: Number(answer) || ticks.length };
   }
 
   async #homeCatchUp() {
@@ -31629,6 +31650,27 @@ const loadsFirst = ({ name, version } = {}) => Object.prototype.hasOwnProperty.c
 const LOAD_STALL_MS = 30000;
 const RETRY_MS = 3000;
 const LOADS = new Map();
+const LIST_WAIT_MS = 30000;
+const LIST_WAIT_MOST_MS = 60000;
+const LIST_DOORS = new Map();   // the list's address -> { asking, until, anew }
+function askList(url, ask, { now = () => Date.now(), doors = LIST_DOORS } = {}) {
+  let door = doors.get(url); if (!door) doors.set(url, (door = { asking: null, until: 0, anew: false }));
+  if (door.asking) return door.asking;
+  const left = door.until - now();
+  if (left > 0) return Promise.reject(Object.assign(new Error('429'), { status: 429, refused: true, waitMs: left }));
+  door.asking = Promise.resolve().then(() => ask(door.anew)).then((text) => { door.asking = null; door.anew = false; return text; }, (e) => {
+    door.asking = null;
+    if (e && e.refused) door.anew = true;
+    if (e && e.status === 429) {
+      const after = Number(e.retryAfter);
+      e.waitMs = after > 0 ? Math.min(after * 1000, LIST_WAIT_MOST_MS) : LIST_WAIT_MS;
+      door.until = now() + e.waitMs;
+    }
+    throw e;
+  });
+  return door.asking;
+}
+
 const SIZES = new Map(), SIZES_KEY = 'arena.load.sizes.v1', SIZES_KEPT = 64;
 const HEADS = new Map();   // address -> the AbortController of its HEAD
 const sizesStore = () => { try { return globalThis.localStorage || null; } catch { return null; } };
@@ -31645,7 +31687,8 @@ const LOAD_SIZE_MS = 4000;
 const LOAD_SPEED_MS = 5000;
 const LOAD_GAP_MS = 2000;
 
-function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, astc = false, scriptsOnly = false, loads = LOADS, stallMs = LOAD_STALL_MS, retryMs = RETRY_MS, giveUp = Infinity, sizes = true, sizeMs = LOAD_SIZE_MS, ended = null, page = null, known = SIZES, now = () => Date.now() }) {
+function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, astc = false, scriptsOnly = false, loads = LOADS, stallMs = LOAD_STALL_MS, retryMs = RETRY_MS, giveUp = Infinity, sizes = true, sizeMs = LOAD_SIZE_MS, ended = null, page = null, known = SIZES, now = () => Date.now(),
+  pause = (ms) => new Promise((ok) => setTimeout(ok, ms)), doors = loads === LOADS ? LIST_DOORS : (loads.doors || (loads.doors = new Map())) }) {
   const clean = (x) => String(x || '').replace(/\/+$/, ''), origin = clean(seat), list0 = clean(listFrom), id = String(gameId || '').toLowerCase();
   if (!/^https?:\/\//.test(origin) || !/^https?:\/\//.test(list0) || !/^[0-9a-f]{64}$/.test(id)) return null;
   const held = `${id}@${origin}${scriptsOnly ? '#scripts' : ''}`;
@@ -31659,25 +31702,26 @@ function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, a
     try {
       arm(); { const h = HEADS.get(url); if (h) h.abort(); }
       const r = await fetcher(url, { mode: 'cors', cache: anew ? 'reload' : 'force-cache', credentials: 'omit', signal: stop.signal }); beat();
-      if (!r.ok) throw Object.assign(new Error(`${r.status}`), { refused: true });
+      if (!r.ok) throw Object.assign(new Error(`${r.status}`), { refused: true, status: r.status, retryAfter: r.headers && r.headers.get('retry-after') });
       const size = Number(r.headers.get('content-length')) || 0, parts = [], body = r.body.getReader(); onBytes(0, size);
       for (;;) { arm(); const { done, value } = await body.read(); beat(); if (done) break; parts.push(value); seen += value.byteLength; onBytes(seen, size); }
       return parts;
     } finally { clearTimeout(timer); }
   };
-  const untilRead = async (url, onBytes, most = Infinity) => {
+  const untilRead = async (url, onBytes, most = Infinity, once = read) => {
     for (let dry = 0, anew = false; ;) {
       if (ended && ended.aborted) return null;   // ended in the pause before this try: nothing more goes over the line
       let moved = false;
-      try { return await read(url, (seen, size) => { if (seen > 0) moved = true; onBytes(seen, size); }, anew); } catch (e) {
+      try { return await once(url, (seen, size) => { if (seen > 0) moved = true; onBytes(seen, size); }, anew); } catch (e) {
         if (ended && ended.aborted) return null;
         anew = !!(e && e.refused); if (anew) load.refused = true;
         load.tries += 1; onBytes(0, 0); dry = moved ? 0 : dry + 1;
         if (dry >= most) return null;
-        await new Promise((ok) => setTimeout(ok, retryMs));
+        await pause((e && e.waitMs) || retryMs);
       }
     }
   };
+  const listRead = (url, onBytes, anew) => askList(url, async (again) => new TextDecoder().decode(await new Blob(await read(url, onBytes, anew || again)).arrayBuffer()), { now, doors });
   const askSizes = (reading) => {
     const wanted = new Map();
     for (const row of [...load.rows, ...load.after]) if (!row.size && row.path !== reading) wanted.set(row.path, [...(wanted.get(row.path) || []), row]);
@@ -31692,7 +31736,8 @@ function loadGame({ seat, gameId, listFrom = seat, fetcher = globalThis.fetch, a
     })).then(() => { load.asking = false; });
   };
   load.promise = (async () => {
-    const html = load.page = page || new TextDecoder().decode(await new Blob(await untilRead(`${list0}/hosting/client?game=${id}`, () => {})).arrayBuffer());
+    const html = load.page = page || await untilRead(`${list0}/hosting/client?game=${id}`, () => {}, Infinity, listRead);
+    if (html === null) throw new Error('the load was ended before its list came');
     const own = scriptsOf(html), list = scriptsOnly ? nearOf(html) : prefetchListOf(html, { astc }).filter((x) => !own.includes(x)); load.count = list.length;
     load.rows = list.map((path) => ({ path, size: sizes ? known.get(path) || 0 : 0, got: 0, done: false }));
     load.after = scriptsOnly ? [] : nearOf(html).map((path) => ({ path, size: sizes ? known.get(path) || 0 : 0 }));
@@ -31964,7 +32009,7 @@ const AHEAD_STORE = 'arena.scripts.v1';
 
 const lineSpared = (c) => !!c && (c.saveData === true || c.type === 'cellular' || /^(slow-2g|2g|3g)$/.test(String(c.effectiveType)) || (Number.isFinite(c.downlink) && c.downlink < 2));
 
-function gameScripts({ here, fetcher = (...a) => globalThis.fetch(...a), shares = () => false, say = () => {}, store = () => null, line = () => null, now = () => Date.now(), stallMs = 30000 } = {}) {
+function gameScripts({ here, fetcher = (...a) => globalThis.fetch(...a), shares = () => false, say = () => {}, store = () => null, line = () => null, now = () => Date.now(), stallMs = 30000, doors = undefined } = {}) {
   const lists = new Map(), loads = new Map();   // game -> its scripts' paths; address -> { promise, stop, ahead }
   let tapped = null;   // the node whose scripts the last tap asked for
   const asides = new Set();   // the stops of the small reads beside (aside)
@@ -31977,7 +32022,15 @@ function gameScripts({ here, fetcher = (...a) => globalThis.fetch(...a), shares 
   const write = (change) => { const b = book(); change(b); memory = b; try { store().setItem(AHEAD_STORE, JSON.stringify(b)); } catch { /* this page only */ } };
   const listOf = (gameId) => {
     if (!lists.has(gameId)) {
-      const p = (async () => { const r = await fetcher(`${here}/hosting/client?game=${gameId}`, { credentials: 'omit', cache: 'force-cache' }); if (!r.ok) throw new Error(`the seat names no client: ${r.status}`); return [...new Set(scriptsOf(await r.text()))]; })();
+      const url = `${here}/hosting/client?game=${gameId}`;
+      const p = askList(url, async (anew) => {
+        const stop = new AbortController(), timer = setTimeout(() => stop.abort(), stallMs);
+        try {
+          const r = await fetcher(url, { credentials: 'omit', cache: anew ? 'reload' : 'force-cache', signal: stop.signal });
+          if (!r.ok) throw Object.assign(new Error(`the seat names no client: ${r.status}`), { refused: true, status: r.status, retryAfter: r.headers && r.headers.get('retry-after') });
+          return await r.text();
+        } finally { clearTimeout(timer); }
+      }, { now, ...(doors ? { doors } : {}) }).then((html) => [...new Set(scriptsOf(html))]);
       lists.set(gameId, p); p.catch(() => lists.delete(gameId));
     }
     return lists.get(gameId);
@@ -32456,7 +32509,7 @@ function alarmMarkOf(fid, a) {
 async function federationStatuses({ nodes, census, verify, fetcher = fetch, only = null, guardianKeysOf = null, tip = null, censusHeight = null }) {
   const verified = new Map(), refused = new Map(), failed = [], alarms = new Map(), firsts = new Map(), restrictive = new Map();
   const seen = new Map();                    // fid -> Map(record hex -> [seat])
-  const bound = Number.isInteger(tip) ? tip : Number.isInteger(censusHeight) ? censusHeight + CENSUS_TIP_SLACK : null;
+  const bound = Number.isInteger(tip) ? tip : Number.isInteger(censusHeight) ? Math.max(censusHeight + CENSUS_TIP_SLACK, checkedTipFor(census) ?? 0) : null;
   const keysOf = (fid) => { if (typeof guardianKeysOf !== 'function') return null; try { const k = guardianKeysOf(fid); return Array.isArray(k) && k.length ? k : null; } catch { return null; } };
   const add = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
   let closed = false;
@@ -32546,6 +32599,7 @@ async function federationStatuses({ nodes, census, verify, fetcher = fetch, only
         why: `${why ? `no record stands: ${why}` : 'no node holds a record of this federation'}${says ? ` - a refused record says ${says}, so no deposit or join` : ''}` };
     const stood = new Set((verified.get(fid) || []).map((v) => String(v.from)));
     const fh = [...(firsts.get(fid) || new Map())].filter(([u]) => stood.has(u)).map(([, h]) => h).sort((a, b) => a - b);
+    if (stood.size) st.seats = stood.size;   // how many of the seats asked served a record of it that stands
     const aged = fh.length ? { ...st, firstHeight: fh[Math.floor(fh.length / 2)] } : st;
     out.set(fid, alarms.has(fid) ? { ...aged, alarm: alarms.get(fid), allows: { ...aged.allows, deposit: false } } : aged);
   }
@@ -37628,6 +37682,32 @@ function hintLobbySearch(nodes) {
   try { return lobbyQuery(search) ? search : null; } catch { return null; }
 }
 
+const SEATS_ASK_MS = 10000;
+const SEATS_LISTED_PER_KEY = 2;
+
+async function moreSeatsForStake({ nodes, needed, committee = [], census = null, announced = null, via = (u) => u, fetcher = fetch, localOk = false,
+  waitMs = SEATS_ASK_MS, refused = false, onAsking = null, setTimer = (f, ms) => setTimeout(f, ms), clearTimer = (t) => clearTimeout(t) }) {
+  const given = [...new Set((nodes || []).map(rootOf))];
+  if (!refused && given.length >= needed) return { nodes, added: [], asked: false };
+  if (onAsking) onAsking();
+  const keys = new Set((committee || []).map((k) => (typeof k === 'string' ? k.toLowerCase() : toHex(k))));
+  const have = new Set(given), added = [], listed = new Map();
+  const add = (u) => { const r = rootOf(via(u)); if (have.has(r)) return false; have.add(r); added.push(r); return true; };
+  const seats = (census || []).filter((e) => e && e.pubkey && keys.has(toHex(e.pubkey)));
+  for (const u of censusEndpoints(seats, { localOk, announced })) add(u);
+  const asks = given.map(async (endpoint) => {
+    const body = await askOne({ endpoint }, { fetcher, askMs: waitMs });
+    for (const h of hintsOfAnswer(body, { localOk })) {
+      const k = h.node, had = listed.get(k) || 0;
+      if (k && keys.has(k) && had < SEATS_LISTED_PER_KEY && add(h.endpoint)) listed.set(k, had + 1);
+    }
+  });
+  let timer = null;
+  await Promise.race([Promise.allSettled(asks), new Promise((ok) => { timer = setTimer(ok, waitMs); })]);
+  clearTimer(timer);
+  return { nodes: [...nodes, ...added.slice()], added: added.slice(), asked: true };
+}
+
 function checkedAnnouncements(lists, { verify, nowMs = Date.now() } = {}) {
   const out = new Map();
   if (typeof verify !== 'function') return out;
@@ -40767,7 +40847,7 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          lobbyQuery: lobbyQuery, fetchLobby: fetchLobby, handoutRefusalWords: handoutRefusalWords, warmHandoutProofs: warmHandoutProofs, playedNow: playedNow, saysNotPlayed: saysNotPlayed, NOT_PLAYED_WORDS: NOT_PLAYED_WORDS, PLAYED_FRESH_MS: PLAYED_FRESH_MS, PLAYED_WAIT_MS: PLAYED_WAIT_MS, PLAYED_WAIT_BACKUP_MS: PLAYED_WAIT_BACKUP_MS, PLAYED_OUT_MS: PLAYED_OUT_MS, lobbySeatHint: lobbySeatHint, lobbyAskNow: lobbyAskNow, lobbyReadsNow: lobbyReadsNow, gameParts: gameParts, lobbyLine: lobbyLine, lobbyJoinSearch: lobbyJoinSearch,
          fetchGames: fetchGames, oneTilePerGame: oneTilePerGame, checkedGameInfoOfTile: checkedGameInfoOfTile, checkedGameInfo: checkedGameInfo, rowsOfGame: rowsOfGame, gameClientFile: gameClientFile,
          censusEndpoints: censusEndpoints, mergeNodes: mergeNodes,
-         gatherHints: gatherHints, hintLobbySearch: hintLobbySearch, hintsOfAnswer: hintsOfAnswer, checkedAnnouncements: checkedAnnouncements, fetchAnnouncements: fetchAnnouncements, seatEndpointsOf: seatEndpointsOf, BOOTSTRAP_HINTS: BOOTSTRAP_HINTS, BOOTSTRAP_HINTS_AT: BOOTSTRAP_HINTS_AT, BOOTSTRAP_OPERATORS_NEEDED: BOOTSTRAP_OPERATORS_NEEDED,
+         gatherHints: gatherHints, hintLobbySearch: hintLobbySearch, moreSeatsForStake: moreSeatsForStake, hintsOfAnswer: hintsOfAnswer, checkedAnnouncements: checkedAnnouncements, fetchAnnouncements: fetchAnnouncements, seatEndpointsOf: seatEndpointsOf, BOOTSTRAP_HINTS: BOOTSTRAP_HINTS, BOOTSTRAP_HINTS_AT: BOOTSTRAP_HINTS_AT, BOOTSTRAP_OPERATORS_NEEDED: BOOTSTRAP_OPERATORS_NEEDED,
          SIGNER_ANSWER_MS: SIGNER_ANSWER_MS,
          lobbyOnePerKind: lobbyOnePerKind, phraseWalletEntries: phraseWalletEntries, forgetPhrase: forgetPhrase, clientCommittee: clientCommittee, roundAttestors: roundAttestors, clientSettlementSignerNodes: clientSettlementSignerNodes, checkedCensusFor: checkedCensusFor, tooOldFor: tooOldFor, newestCheckedCensus: newestCheckedCensus, federationStatus: federationStatus, approvalFacts: approvalFacts, approvalWords: approvalWords, depositFederation: depositFederation, withdrawFederation: withdrawFederation, safeFederation: safeFederation, custodySummary: custodySummary, custodySays: custodySays, entryWarnings: entryWarnings, warningsSay: warningsSay, federationStatuses: federationStatuses, moveSays: moveSays, migrateFromDraining: migrateFromDraining, MIGRATE_DUST_MSAT: MIGRATE_DUST_MSAT, migratePlayerWallet: migratePlayerWallet, evacuatePlayerWallet: evacuatePlayerWallet, movePlayerWallet: movePlayerWallet, moveCanMsat: moveCanMsat, swapQuote: swapQuote, swapForRound: swapForRound, swapPlayerWalletForRound: swapPlayerWalletForRound, ledgerFederations: ledgerFederations, rememberedInvite: rememberedInvite, federationSays: federationSays, loadSays: loadSays, alarmSays: alarmSays, loadRefusesDeposit: loadRefusesDeposit, pickFederation: pickFederation, moveOffer: moveOffer, FEDERATION_ALLOWS: FEDERATION_ALLOWS, federationIsKnown: federationIsKnown, knownFederation: knownFederation, guardianRowsOf: guardianRowsOf, federationConfirmed: federationConfirmed, confirmFederation: confirmFederation, forgetFederation: forgetFederation, confirmedFederations: confirmedFederations, inviteNamesFederation: inviteNamesFederation, lobbyKeepJoined: lobbyKeepJoined, lobbyRowsAt: lobbyRowsAt, lobbyKeepWhenUnanswered: lobbyKeepWhenUnanswered, lobbyRowOffered: lobbyRowOffered, lobbyRowNotOffered: lobbyRowNotOffered, rowMayBeSeated: rowMayBeSeated, roundSeatedNow: roundSeatedNow, rowAsSeated: rowAsSeated, unplayableWindowLine: unplayableWindowLine, fetchKeylessFederations: fetchKeylessFederations, keylessFundsLine: keylessFundsLine, gatewayUrlsOfView: gatewayUrlsOfView, settledWords: settledWords, onStorageFull: onStorageFull, inactiveFederations: inactiveFederations, nextRoundLine: nextRoundLine, inHoursMinutes: inHoursMinutes, lobbyStakeSats: lobbyStakeSats, SERIES_JOIN_LEAD_MS: SERIES_JOIN_LEAD_MS, FUNDED_JOIN_LEAD_MS: FUNDED_JOIN_LEAD_MS, JOIN_LEAD_MS: JOIN_LEAD_MS, createTrustedGuardianKeys: createTrustedGuardianKeys,
          isLateJoinRound: isLateJoinRound, lateJoinTick: lateJoinTick, runTicksForEntry: runTicksForEntry, entryOpenUntilMs: entryOpenUntilMs, lateJoinLastEntryMs: lateJoinLastEntryMs, LATE_JOIN_JOIN_MS: LATE_JOIN_JOIN_MS,
