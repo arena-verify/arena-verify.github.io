@@ -344,7 +344,22 @@ const HEX_NIBBLE = new Int8Array(128).fill(-1);
 for (let i = 0; i < 10; i++) HEX_NIBBLE[48 + i] = i;
 for (let i = 0; i < 6; i++) { HEX_NIBBLE[65 + i] = 10 + i; HEX_NIBBLE[97 + i] = 10 + i; }
 
+const engineHex = (() => {
+  const slice = globalThis.Buffer?.prototype?.hexSlice;
+  if (slice) return (bytes, n) => slice.call(bytes, 0, n);
+  const own = Uint8Array.prototype.toHex;
+  return own ? (bytes) => own.call(bytes) : null;
+})();
+
+const TYPED_PROTOTYPE = Object.getPrototypeOf(Uint8Array.prototype);
+const typedKind = Object.getOwnPropertyDescriptor(TYPED_PROTOTYPE, Symbol.toStringTag).get;
+const typedLength = Object.getOwnPropertyDescriptor(TYPED_PROTOTYPE, 'length').get;
+
 function toHex(bytes) {
+  if (engineHex !== null && typedKind.call(bytes) === 'Uint8Array') {
+    const n = bytes.length;
+    if (n === typedLength.call(bytes)) return n === 0 ? '' : engineHex(bytes, n);
+  }
   const out = new Array(bytes.length);
   for (let i = 0; i < bytes.length; i++) out[i] = HEX_PAIRS[bytes[i]];
   return out.join('');
@@ -501,7 +516,13 @@ const HOSTING_VERSION = 41;
 const HELD_FIXES_VERSION = 42;
 const runsHeldFixes = (v) => { const n = Number(v); return Number.isInteger(n) && n >= HELD_FIXES_VERSION; };
 const POCKET_VERSION = HELD_FIXES_VERSION;
+const HANDOUT_BOUND_VERSION = 43;
+const bindsHandout = (v) => { const n = Number(v); return Number.isInteger(n) && n >= HANDOUT_BOUND_VERSION; };
 const runsPocketRule = (v) => { const n = Number(v); return Number.isInteger(n) && n >= POCKET_VERSION; };
+const OBJECTION_THRESHOLD_VERSION = 43;
+const objectsAtThreshold = (v) => { const n = Number(v); return Number.isInteger(n) && n >= OBJECTION_THRESHOLD_VERSION; };
+const SLASH_HELD_VERSION = 44;
+const runsSlashHeld = (v) => Number.isInteger(v) && v >= SLASH_HELD_VERSION;
 const CENSUS_KEY_VERSION = 25;
 const STALL_VERSION = 26;
 const STALL_NOTE_QUORUM = 4;
@@ -740,6 +761,7 @@ const TAG = Object.freeze({
   slashPanel: 'ARENA/v1/SlashPanel',
   slashPayoutTable: 'ARENA/v1/SlashPayoutTable',
   slashEscrowOutputs: 'ARENA/v1/SlashEscrowOutputs',
+  slashOffence: 'ARENA/v1/SlashOffence',
   carrierEscrowPegIn: 'ARENA/v1/CarrierEscrowPegIn',
   liquidationClaims: 'ARENA/v1/LiquidationClaims',
   liquidationEscrowOutputs: 'ARENA/v1/LiquidationEscrowOutputs',
@@ -796,6 +818,7 @@ const TAG = Object.freeze({
   vssShareKey: 'ARENA/v1/VssShareKey',
   vssShareNonce: 'ARENA/v1/VssShareNonce',
   vssHandout: 'ARENA/v1/VssHandout',
+  vssHandoutContext: 'ARENA/v1/VssHandoutContext',   // kanban #7315
   remainder: 'ARENA/v1/Remainder',
   claimKeyAttestation: 'ARENA/v1/ClaimKeyAttestation',
   claimKeyAttestationSet: 'ARENA/v1/ClaimKeyAttestationSet',
@@ -1329,6 +1352,960 @@ function onCurveX(x) {
 
 const isCompressedPoint = (k) => k instanceof Uint8Array && k.length === 33 && (k[0] === 0x02 || k[0] === 0x03) && onCurveX(k.subarray(1));
 
+// ---- arena-protocol/src/payout.js
+
+
+const DELIVERED = 'DELIVERED';
+const FAILED = 'FAILED';
+const FORFEIT = 'FORFEIT';
+const VOID = 'VOID';
+
+const ENTRY_VOID = 'ENTRY_VOID';
+
+const REFUNDS = [VOID, ENTRY_VOID];
+const isRefund = (outcome) => REFUNDS.includes(outcome);
+
+function withGoneStakes(entries, gone) {
+  const keys = gone instanceof Set ? gone : new Set(gone instanceof Map ? gone.keys() : (gone || []));
+  if (!keys.size) return entries;
+  const hexOf = (k) => (k instanceof Uint8Array ? toHex(k) : String(k).toLowerCase());
+  return entries.map((e) => (e && !isRefund(e.outcome) && keys.has(hexOf(e.pubkey || e.playerPubkey)) ? { ...e, outcome: ENTRY_VOID, stakeGone: true } : e));
+}
+
+function netStakeMsat(e) {
+  if (!e || typeof e.stakeMsat !== 'bigint' || typeof e.feeMsat !== 'bigint'
+      || typeof e.donationMsat !== 'bigint')
+    throw new Error('stakes must be BigInt millisatoshi, and an entry names its stake, its fee '
+      + 'and its donation: the net stake is the first less the other two (22A)');
+  const stake = e.stakeMsat;
+  const fee = e.feeMsat;
+  const donation = e.donationMsat;
+  if (stake < 0n || fee < 0n || donation < 0n)
+    throw new Error('a stake, a fee and a donation cannot be negative');
+  const net = stake - fee - donation;
+  if (net < 0n)
+    throw new Error(`a fee of ${e.feeMsat} and a donation of ${e.donationMsat} come out of a `
+      + `stake of ${e.stakeMsat}, and cannot come to more than it`);
+  return net;
+}
+
+function rankWeights(k) {
+  if (k <= 0) return [];
+  const w = [4n ** BigInt(k - 1)];
+  while (w.length < k) w.push((w[w.length - 1] / 4n) * 3n);   // exact: w_i still holds 4^(k-i)
+  return w;
+}
+
+const payingRanks = (qualifiers) =>
+  qualifiers <= 0 ? 0 : Math.max(1, Math.ceil(qualifiers / 4));
+
+const remainderKey = (roundId, pubkey) => {
+  const w = new Writer();
+  w.bytes32(roundId);
+  w.bytes32(pubkey);
+  return bytesToBigInt(taggedHash(TAG.remainder, w.finish()));
+};
+function remainderOrder(roundId, entries) {
+  return entries
+    .map((e) => ({ e, key: remainderKey(roundId, e.pubkey) }))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .map((x) => x.e);
+}
+
+const isQualifier = (e, minScore = 0) => e.outcome === DELIVERED && e.score >= minScore;
+
+const PAYOUT_SHARES_MAX = 10;
+const PAYOUT_SHARES_TOTAL = 10000;
+function payoutSharesFit(shares) {
+  if (!Array.isArray(shares) || shares.length < 1 || shares.length > PAYOUT_SHARES_MAX)
+    return { ok: false, why: `a top split names 1 to ${PAYOUT_SHARES_MAX} shares` };
+  for (let i = 0; i < shares.length; i++) {
+    const s = shares[i];
+    if (!Number.isInteger(s) || s < 1 || s > PAYOUT_SHARES_TOTAL)
+      return { ok: false, why: `a top split's share is a whole number of basis points, 1 to ${PAYOUT_SHARES_TOTAL}; place ${i + 1} names ${s}` };
+    if (i > 0 && s > shares[i - 1])
+      return { ok: false, why: `a top split never pays a lower place more: place ${i + 1} names ${s} bps after ${shares[i - 1]}` };
+  }
+  const sum = shares.reduce((t, s) => t + s, 0);
+  if (sum !== PAYOUT_SHARES_TOTAL) return { ok: false, why: `a top split's shares come to ${PAYOUT_SHARES_TOTAL} bps (the whole pot); these come to ${sum}` };
+  return { ok: true };
+}
+
+function computePayoutTable({ roundId, entries, minScore = 0, payoutShares = null, protocolVersion = null }) {
+  if (payoutShares !== null && payoutShares !== undefined) {
+    const fit = payoutSharesFit(payoutShares);
+    if (!fit.ok) throw new Error(fit.why);
+  }
+  const split = payoutShares !== null && payoutShares !== undefined;
+  const net = new Map(entries.map((e) => [e, netStakeMsat(e)]));
+
+  const activated = entries.filter((e) => !isRefund(e.outcome));
+  const pool = activated
+    .filter((e) => e.outcome === FAILED || e.outcome === FORFEIT)
+    .reduce((s, e) => s + net.get(e), 0n);
+
+  const salted = saltsTies(protocolVersion);
+  const tieKey = salted ? new Map(entries.map((e) => [e, remainderKey(roundId, e.pubkey)])) : null;
+  const qualifiers = activated
+    .filter((e) => isQualifier(e, minScore))
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (salted) {
+        const ka = tieKey.get(a), kb = tieKey.get(b);
+        if (ka !== kb) return ka < kb ? -1 : 1;
+      }
+      return compareBytes(a.pubkey, b.pubkey);
+    });
+
+  const keepsTheirStake = (e) => e.outcome === DELIVERED && e.score < minScore;
+  const settling = activated.filter((e) => !keepsTheirStake(e));
+
+  const payouts = new Map();
+  for (const e of activated) payouts.set(e, 0n);
+  for (const e of qualifiers) payouts.set(e, net.get(e));       // net stake back
+
+  const k = split ? Math.min(payoutShares.length, qualifiers.length)
+    : Math.min(payingRanks(qualifiers.length), qualifiers.length);
+
+  const weights = (split ? payoutShares.slice(0, k).map((s) => BigInt(s)) : rankWeights(k))
+    .map((w, i) => w * net.get(qualifiers[i]));
+  const total = weights.reduce((s, w) => s + w, 0n);
+
+  let reserveMsat = 0n;
+  if (splitsTies(protocolVersion)) {
+    const even = evenTieShares({ roundId, qualifiers, k, pool, net, split, payoutShares });
+    if (even) {
+      for (const [e, share] of even.shares) payouts.set(e, payouts.get(e) + share);
+      reserveMsat = even.reserveMsat;
+      const paid31 = [...payouts.values()].reduce((s, v) => s + v, 0n);
+      const staked31 = settling.reduce((s, e) => s + net.get(e), 0n);
+      if (qualifiers.length > 0 && paid31 + reserveMsat !== staked31)
+        throw new Error(`payout invariant broken: paid ${paid31} and ${reserveMsat} to the reserves against staked ${staked31}`);
+      return { pool, qualifiers: qualifiers.length, payingRanks: even.payingRanks, settling, activated, reserveMsat,
+        table: activated.map((e) => ({ pubkey: e.pubkey, amountMsat: payouts.get(e) })) };
+    }
+  }
+
+  let handed = 0n;
+  if (total > 0n && pool > 0n) {
+    for (let i = 0; i < k; i++) {
+      const share = (pool * weights[i]) / total;              // floor
+      payouts.set(qualifiers[i], payouts.get(qualifiers[i]) + share);
+      handed += share;
+    }
+    let left = pool - handed;
+    if (left > 0n) {
+      const order = remainderOrder(roundId, qualifiers.slice(0, k));
+      for (let i = 0; left > 0n; i = (i + 1) % order.length) {
+        payouts.set(order[i], payouts.get(order[i]) + 1n);
+        left -= 1n;
+      }
+      handed = pool;
+    }
+  }
+
+  const paid = [...payouts.values()].reduce((s, v) => s + v, 0n);
+  const staked = settling.reduce((s, e) => s + net.get(e), 0n);
+
+  if (qualifiers.length > 0 && paid !== staked)
+    throw new Error(`payout invariant broken: paid ${paid} against staked ${staked}`);
+
+  return {
+    pool,
+    qualifiers: qualifiers.length,
+    payingRanks: k,
+    settling,
+    activated,
+    reserveMsat: 0n,
+    table: activated.map((e) => ({ pubkey: e.pubkey, amountMsat: payouts.get(e) })),
+  };
+}
+
+function evenTieShares({ roundId, qualifiers, k, pool, net, split, payoutShares }) {
+  if (k === 0 || pool <= 0n) return null;
+  const groups = [];
+  for (let i = 0; i < qualifiers.length;) {
+    let j = i + 1;
+    while (j < qualifiers.length && qualifiers[j].score === qualifiers[i].score) j++;
+    if (i < k) groups.push({ from: i, members: qualifiers.slice(i, j) });
+    i = j;
+  }
+  if (!groups.some((g) => g.members.length > 1)) return null;
+  const placeW = split ? payoutShares.slice(0, k).map((s) => BigInt(s)) : rankWeights(k);
+  const wAt = (p) => (p < k ? placeW[p] : 0n);
+  const gcd = (a, b) => (b === 0n ? a : gcd(b, a % b));
+  const L = groups.reduce((l, g) => { const n = BigInt(g.members.length); return (l * n) / gcd(l, n); }, 1n);
+  const units = groups.map((g) => {
+    const n = BigInt(g.members.length);
+    let sumW = 0n; for (let p = g.from; p < g.from + g.members.length; p++) sumW += wAt(p);
+    const nets = g.members.reduce((s, e) => s + net.get(e), 0n);
+    return { g, n, weight: (sumW * (L / n)) * nets };
+  });
+  const total = units.reduce((s, u) => s + u.weight, 0n);
+  if (total <= 0n) return null;
+  const shares = new Map();
+  let handed = 0n, reserveMsat = 0n;
+  const untied = [];
+  for (const u of units) {
+    const share = (pool * u.weight) / total;
+    handed += share;
+    if (u.n === 1n) { shares.set(u.g.members[0], share); untied.push(u.g.members[0]); continue; }
+    const each = share / u.n;
+    for (const e of u.g.members) shares.set(e, each);
+    reserveMsat += share - each * u.n;   // the odd msat of the tie's division: the reserves', no player's
+  }
+  let left = pool - handed;
+  if (left > 0n) {
+    const paidUntied = untied.filter((e) => wAt(qualifiers.indexOf(e)) > 0n);
+    if (!paidUntied.length) { reserveMsat += left; left = 0n; }
+    else {
+      const order = remainderOrder(roundId, paidUntied);
+      for (let i = 0; left > 0n; i = (i + 1) % order.length) { shares.set(order[i], shares.get(order[i]) + 1n); left -= 1n; }
+    }
+  }
+  const payingRanks = Math.max(k, ...groups.map((g) => g.from + g.members.length));
+  return { shares, reserveMsat, payingRanks };
+}
+
+function encodePayoutTable({ roundId, table }) {
+  const w = new Writer();
+  w.u8(TYPE_PAYOUT_TABLE);
+  w.u16(PROTOCOL_VERSION);
+  w.bytes32(roundId);
+  const rows = [...table].sort((a, b) => compareBytes(a.pubkey, b.pubkey));
+  w.vec(rows, (row, ww) => {
+    ww.bytes32(row.pubkey);
+    ww.u64(row.amountMsat);
+  });
+  return w.finish();
+}
+
+function decodePayoutTable(bytes) {
+  const r = new Reader(bytes);
+  if (r.u8() !== TYPE_PAYOUT_TABLE) throw new Error('not a payout table');
+  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
+  const roundId = r.bytes32();
+  const table = r.vec((rr) => ({ pubkey: rr.bytes32(), amountMsat: rr.u64() }));
+  if (r.at !== bytes.length) throw new Error('trailing bytes after the payout table');
+  return { roundId, table };
+}
+
+const payoutTableId = (t) => taggedHash(TAG.payoutTable, encodePayoutTable(t));
+
+function noQuorumOutcome({ signatures, needed, equivocationProven, state }) {
+  if (!Number.isInteger(signatures) || signatures < 0)
+    throw new Error('signatures is a count of committee members, and cannot be negative');
+  if (!Number.isInteger(needed) || needed <= 0)
+    throw new Error('the threshold is a positive count of committee members');
+
+  if (state === 'FINAL')
+    return {
+      outcome: null,
+      why: 'that result is already FINAL, and a later failure does not erase it: '
+        + 'VOID is reachable only from PROVISIONAL',
+    };
+
+  if (signatures >= needed)
+    return { outcome: null, why: `the committee agreed: ${signatures} of ${needed}` };
+
+  if (equivocationProven === true)
+    return {
+      outcome: FORFEIT,
+      why: `no quorum at ${signatures} of ${needed}, and the player signed two `
+        + 'chains: 13B forfeits the entry',
+    };
+
+  return {
+    outcome: VOID,
+    why: `no quorum at ${signatures} of ${needed}, and nothing shows the player `
+      + 'caused it: the fault is the operator side and the stake goes back',
+  };
+}
+
+const SETTLEMENT_THRESHOLD = 5;
+
+// ---- arena-protocol/src/contribution.js
+
+
+const CONTRIB_KEY_BYTES = 33, CONTRIB_BPS_TOTAL = 10000, CONTRIB_DAY_BLOCKS = 144;
+const isContribRecipientKey = (b) => b instanceof Uint8Array && b.length === CONTRIB_KEY_BYTES && (b[0] === 0x02 || b[0] === 0x03);
+
+const MILESTONES = Object.freeze(['first-paid', 'retention', 'gross-share', 'new-share']);
+const RETENTION_BLOCKS = 4032;
+const T1_IDENTITIES = 1000, T2_RETAINED = 300, T3_GROSS_BPS = 2000, T4_NEW_BPS = 3000, T4_WINDOWS = 6, T4_WINDOW_BLOCKS = 4320;
+const SPEC_SCALE = Object.freeze({ t1Identities: T1_IDENTITIES, t2Retained: T2_RETAINED, retentionBlocks: RETENTION_BLOCKS, t3GrossBps: T3_GROSS_BPS,
+  t3WindowBlocks: null, t4NewBps: T4_NEW_BPS, t4Windows: T4_WINDOWS, t4WindowBlocks: T4_WINDOW_BLOCKS, lagBlocks: 288 });
+const TEST_SCALE = Object.freeze({ t1Identities: 3, t2Retained: 2, retentionBlocks: 6, t3GrossBps: 2000, t3WindowBlocks: 12,
+  t4NewBps: 3000, t4Windows: 3, t4WindowBlocks: 6, lagBlocks: 6 });
+const CONTRIBUTION_SCALE = Object.freeze({ mainnet: SPEC_SCALE, testnet4: SPEC_SCALE, regtest: TEST_SCALE, devnet: TEST_SCALE });
+const contributionScaleOf = (network) => CONTRIBUTION_SCALE[network] || SPEC_SCALE;
+const REFERENCE_AGREEMENT = Object.freeze({
+  base: Object.freeze({ targetBps: 250, cliffBlocks: 26280, days: 730 }),
+  tranche: Object.freeze({ bps: 250, windowBlocks: 12960, expiresAfter: 157680 }),
+  attributionFloorBps: 3000, tailBlocks: 52560,
+});
+
+const CONTRIB_SITE_KEY_BYTES = 33;
+const isContribSiteKey = (b) => b instanceof Uint8Array && b.length === CONTRIB_SITE_KEY_BYTES && (b[0] === 2 || b[0] === 3);
+const contribHexOf = (k) => (typeof k === 'string' ? k.toLowerCase() : toHex(k));
+const isContribU32 = (n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+
+function agreementStands(a) {
+  if (!a || !isContribRecipientKey(a.recipientPk)) return { ok: false, why: 'an agreement names the contributor\'s recipient key (33 bytes)' };
+  if (!Array.isArray(a.siteKeys) || !a.siteKeys.length || a.siteKeys.length > 256 || !a.siteKeys.every(isContribSiteKey))
+    return { ok: false, why: 'an agreement names 1 to 256 site keys, 33-byte compressed keys each' };
+  if (new Set(a.siteKeys.map(toHex)).size !== a.siteKeys.length) return { ok: false, why: 'a site key is named twice' };
+  if (!isContribU32(a.startHeight)) return { ok: false, why: 'start_height is a block height' };
+  const b = a.base || {};
+  if (!Number.isInteger(b.targetBps) || b.targetBps < 0 || !isContribU32(b.cliffBlocks) || !Number.isInteger(b.days) || b.days < 1 || b.days > 0xffff)
+    return { ok: false, why: 'the base is { target_bps, cliff_blocks, days >= 1 }' };
+  if (!Array.isArray(a.tranches) || a.tranches.length !== MILESTONES.length) return { ok: false, why: `an agreement has ${MILESTONES.length} tranches, one per milestone` };
+  for (const [i, t] of a.tranches.entries()) {
+    if (t.milestone !== MILESTONES[i]) return { ok: false, why: `tranche ${i + 1} is the ${MILESTONES[i]} milestone` };
+    if (!Number.isInteger(t.bps) || t.bps < 0 || !isContribU32(t.windowBlocks) || t.windowBlocks < 1 || !isContribU32(t.expiresHeight) || t.expiresHeight <= a.startHeight)
+      return { ok: false, why: `tranche ${i + 1} is { bps, window_blocks >= 1, expires_height after start_height }` };
+  }
+  const total = b.targetBps + a.tranches.reduce((s, t) => s + t.bps, 0);
+  if (total > CONTRIB_BPS_TOTAL) return { ok: false, why: `the agreement's base and tranches come to ${total} basis points, more than the whole set` };
+  if (!Number.isInteger(a.attributionFloorBps) || a.attributionFloorBps < 0 || a.attributionFloorBps > CONTRIB_BPS_TOTAL) return { ok: false, why: 'the attribution floor is 0 to 10000 basis points' };
+  if (!isContribU32(a.tailBlocks)) return { ok: false, why: 'tail_blocks is a block count' };
+  return { ok: true, targetBps: total };
+}
+
+function encodeContributionAgreement(a) {
+  const s = agreementStands(a);
+  if (!s.ok) throw new Error(s.why);
+  const w = new Writer();
+  w.u8(TYPE_CONTRIBUTION_AGREEMENT);
+  w.u16(PROTOCOL_VERSION);
+  w.bytes(a.recipientPk, CONTRIB_KEY_BYTES);
+  w.vec([...a.siteKeys].sort((x, y) => (toHex(x) < toHex(y) ? -1 : 1)), (k) => w.bytes(k, CONTRIB_SITE_KEY_BYTES));
+  w.u32(a.startHeight);
+  w.u16(a.base.targetBps); w.u32(a.base.cliffBlocks); w.u16(a.base.days);
+  for (const t of a.tranches) { w.u16(t.bps); w.u8(MILESTONES.indexOf(t.milestone)); w.u32(t.windowBlocks); w.u32(t.expiresHeight); }
+  w.u16(a.attributionFloorBps);
+  w.u32(a.tailBlocks);
+  return w.finish();
+}
+
+function decodeContributionAgreement(bytes) {
+  const r = new Reader(bytes);
+  if (r.u8() !== TYPE_CONTRIBUTION_AGREEMENT) throw new Error('not a contribution agreement');
+  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
+  const recipientPk = r.bytes(CONTRIB_KEY_BYTES);
+  const siteKeys = r.vec(() => r.bytes(CONTRIB_SITE_KEY_BYTES));
+  const startHeight = r.u32();
+  const base = { targetBps: r.u16(), cliffBlocks: r.u32(), days: r.u16() };
+  const tranches = MILESTONES.map(() => {
+    const bps = r.u16(), m = r.u8();
+    if (m >= MILESTONES.length) throw new Error('an unknown milestone');
+    return { bps, milestone: MILESTONES[m], windowBlocks: r.u32(), expiresHeight: r.u32() };
+  });
+  const attributionFloorBps = r.u16();
+  const tailBlocks = r.u32();
+  if (r.at !== bytes.length) throw new Error('trailing bytes after the contribution agreement');
+  const a = { recipientPk, siteKeys, startHeight, base, tranches, attributionFloorBps, tailBlocks };
+  const s = agreementStands(a);
+  if (!s.ok) throw new Error(s.why);
+  return a;
+}
+
+const contributionAgreementId = (a) => taggedHash(TAG.contributionAgreement, encodeContributionAgreement(a));
+
+function encodeContributionLeave(l) {
+  if (!(l.agreementId instanceof Uint8Array) || l.agreementId.length !== 32 || !isContribU32(l.atHeight)) throw new Error('a leave names an agreement and a height');
+  const w = new Writer();
+  w.u8(TYPE_CONTRIBUTION_LEAVE); w.u16(PROTOCOL_VERSION); w.bytes32(l.agreementId); w.u32(l.atHeight);
+  return w.finish();
+}
+function decodeContributionLeave(bytes) {
+  const r = new Reader(bytes);
+  if (r.u8() !== TYPE_CONTRIBUTION_LEAVE) throw new Error('not a contribution leave');
+  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
+  const out = { agreementId: r.bytes32(), atHeight: r.u32() };
+  if (r.at !== bytes.length) throw new Error('trailing bytes after the contribution leave');
+  return out;
+}
+const contributionLeaveDigest = (l) => taggedHash(TAG.contributionLeave, encodeContributionLeave(l));
+
+function encodeContributionTermination(t) {
+  if (!(t.agreementId instanceof Uint8Array) || t.agreementId.length !== 32 || !isContribU32(t.atHeight)) throw new Error('a termination names an agreement and a height');
+  if (typeof t.cause !== 'string' || !t.cause.trim() || t.cause.length > 500) throw new Error('a termination states its cause, at most 500 characters');
+  const w = new Writer();
+  w.u8(TYPE_CONTRIBUTION_TERMINATION); w.u16(PROTOCOL_VERSION); w.bytes32(t.agreementId); w.u32(t.atHeight); w.str(t.cause);
+  return w.finish();
+}
+function decodeContributionTermination(bytes) {
+  const r = new Reader(bytes);
+  if (r.u8() !== TYPE_CONTRIBUTION_TERMINATION) throw new Error('not a contribution termination');
+  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
+  const out = { agreementId: r.bytes32(), atHeight: r.u32(), cause: r.str() };
+  if (r.at !== bytes.length) throw new Error('trailing bytes after the contribution termination');
+  return out;
+}
+const contributionTerminationDigest = (t) => taggedHash(TAG.contributionTermination, encodeContributionTermination(t));
+
+function contributionFacts(facts, siteKeys) {
+  const mine = new Set((siteKeys || []).map(contribHexOf));
+  const rows = [...(facts || [])].map((f) => ({ height: Number(f.height), identity: contribHexOf(f.identity), mineEntry: !!f.frontendPk && mine.has(contribHexOf(f.frontendPk)), grossMsat: BigInt(f.grossMsat || 0) }))
+    .sort((a, b) => (a.height - b.height) || (a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0));
+  const first = new Map();   // identity -> { height, mine }
+  const later = new Map();   // identity -> heights after the first, ascending
+  for (const r of rows) {
+    if (!first.has(r.identity)) { first.set(r.identity, { height: r.height, mine: r.mineEntry }); continue; }
+    if (!later.has(r.identity)) later.set(r.identity, []);
+    later.get(r.identity).push(r.height);
+  }
+  const news = [...first.values()].sort((a, b) => a.height - b.height);
+  return { rows, first, later, news };
+}
+
+const contribCountIn = (sorted, lo, hi) => {   // how many of `sorted` (ascending numbers) lie in [lo, hi]
+  const lower = (x) => { let a = 0, b = sorted.length; while (a < b) { const m = (a + b) >> 1; if (sorted[m] < x) a = m + 1; else b = m; } return a; };
+  return Math.max(0, lower(hi + 1) - lower(lo));
+};
+
+function contribFloorHolds(F, a, h, windowBlocks) {
+  const lo = Math.max(a.startHeight, h - windowBlocks + 1);
+  const all = contribCountIn(F.newHeights, lo, h), his = contribCountIn(F.myNewHeights, lo, h);
+  return all > 0 && his * CONTRIB_BPS_TOTAL >= all * a.attributionFloorBps;
+}
+
+function contribMilestoneHeight(F, a, t, network, main = network === 'mainnet') {
+  const S = contributionScaleOf(network);
+  const myFirsts = F.myNewHeights;   // first paid entries carrying his keys, since start, ascending
+  if (t.milestone === 'first-paid') return myFirsts.length >= S.t1Identities ? myFirsts[S.t1Identities - 1] : null;
+  if (t.milestone === 'retention') {
+    const back = [];
+    for (const [id, f] of F.first) {
+      if (!f.mine || f.height < a.startHeight) continue;
+      const again = (F.later.get(id) || []).find((h) => h >= f.height + S.retentionBlocks);
+      if (again !== undefined) back.push(again);
+    }
+    back.sort((x, y) => x - y);
+    return back.length >= S.t2Retained ? back[S.t2Retained - 1] : null;
+  }
+  if (t.milestone === 'gross-share') {
+    if (!main) return null;
+    const W = S.t3WindowBlocks || t.windowBlocks, sums = new Map();
+    for (const r of F.rows) {
+      if (r.height < a.startHeight) continue;
+      const k = Math.floor((r.height - a.startHeight) / W);
+      const s = sums.get(k) || { all: 0n, his: 0n };
+      s.all += r.grossMsat; if (r.mineEntry) s.his += r.grossMsat;
+      sums.set(k, s);
+    }
+    for (const k of [...sums.keys()].sort((x, y) => x - y)) {
+      const s = sums.get(k);
+      if (s.all > 0n && s.his * BigInt(CONTRIB_BPS_TOTAL) >= s.all * BigInt(S.t3GrossBps)) return a.startHeight + (k + 1) * W - 1;
+    }
+    return null;
+  }
+  if (t.milestone === 'new-share') {
+    const W = S.t4WindowBlocks, per = new Map();
+    for (const n of F.news) {
+      if (n.height < a.startHeight) continue;
+      const k = Math.floor((n.height - a.startHeight) / W);
+      const s = per.get(k) || { all: 0, his: 0 };
+      s.all += 1; if (n.mine) s.his += 1;
+      per.set(k, s);
+    }
+    const last = per.size ? Math.max(...per.keys()) : -1;
+    let run = 0;
+    for (let k = 0; k <= last; k++) {
+      const s = per.get(k);
+      run = s && s.his * CONTRIB_BPS_TOTAL >= s.all * S.t4NewBps ? run + 1 : 0;
+      if (run >= S.t4Windows) return a.startHeight + (k + 1) * W - 1;
+    }
+    return null;
+  }
+  return null;
+}
+
+function contribTrancheVestsAt(F, a, t, { network, until, main }) {
+  const m = contribMilestoneHeight(F, a, t, network, main);
+  if (m === null) return null;
+  const end = Math.min(t.expiresHeight, until);
+  if (m > end) return null;
+  const candidates = new Set([m]);
+  for (const h of F.newHeights) { if (h > m && h <= end) candidates.add(h); if (h + t.windowBlocks > m && h + t.windowBlocks <= end) candidates.add(h + t.windowBlocks); }
+  for (const h of [...candidates].sort((x, y) => x - y)) if (contribFloorHolds(F, a, h, t.windowBlocks)) return h;
+  return null;
+}
+
+function baseVestedBps(a, height) {
+  const { targetBps, cliffBlocks, days } = a.base;
+  if (height < a.startHeight + cliffBlocks) return 0;
+  const elapsed = Math.min(days, Math.floor((height - a.startHeight) / CONTRIB_DAY_BLOCKS));
+  return Math.trunc((targetBps * elapsed) / days);
+}
+
+function contributionShare(a, { facts = [], height, network, main = network === 'mainnet', leftAt = null, terminatedAt = null } = {}) {
+  const h = Number(height);
+  const stops = [leftAt, terminatedAt].filter((x) => x !== null && x !== undefined).map(Number);
+  const until = stops.length ? Math.min(...stops) : Infinity;
+  const base = contributionFacts(facts, a.siteKeys);
+  const F = { ...base,
+    newHeights: base.news.filter((n) => n.height >= a.startHeight).map((n) => n.height),
+    myNewHeights: base.news.filter((n) => n.mine && n.height >= a.startHeight).map((n) => n.height) };
+  const at = Math.min(h, until);
+  const tranches = a.tranches.map((t) => {
+    const metAt = contribMilestoneHeight(F, a, t, network, main);
+    const vestedAt = contribTrancheVestsAt(F, a, t, { network, until, main });
+    return { milestone: t.milestone, bps: t.bps, metAt, vestedAt, vested: vestedAt !== null && vestedAt <= at };
+  });
+  const baseBps = baseVestedBps(a, at);
+  const vestedBps = baseBps + tranches.reduce((s, t) => s + (t.vested ? t.bps : 0), 0);
+  let shareBps = vestedBps, state = 'active';
+  if (terminatedAt !== null && terminatedAt !== undefined && h >= Number(terminatedAt)) { shareBps = 0; state = 'terminated'; }
+  else if (leftAt !== null && leftAt !== undefined && h >= Number(leftAt)) {
+    state = h < Number(leftAt) + a.tailBlocks ? 'tail' : 'ended';
+    if (state === 'ended') shareBps = 0;
+  }
+  return { shareBps, vestedBps, baseBps, tranches, state };
+}
+
+function contributionShares(recipients, shareOf) {
+  if (!Array.isArray(recipients) || !recipients.some((r) => r && r.contribution)) return recipients;
+  const theirs = recipients.map((r) => (r.contribution ? Math.max(0, Math.min(CONTRIB_BPS_TOTAL, Number(shareOf(r)) || 0)) : null));
+  const taken = theirs.reduce((t, x) => t + (x === null ? 0 : x), 0);
+  const othersBase = recipients.reduce((t, r) => t + (r.contribution ? 0 : r.shareBps), 0);
+  const rest = Math.max(0, CONTRIB_BPS_TOTAL - taken);
+  const out = recipients.map((r, i) => ({ recipientPk: r.recipientPk, label: r.label,
+    shareBps: r.contribution ? theirs[i] : (othersBase > 0 ? Math.floor((r.shareBps * rest) / othersBase) : 0) }));
+  const short = CONTRIB_BPS_TOTAL - out.reduce((t, x) => t + x.shareBps, 0);
+  const first = recipients.findIndex((r) => !r.contribution);
+  if (short && first >= 0) out[first].shareBps += short;
+  return out;
+}
+
+function factsFromSeasonRounds(rounds, heightOf) {
+  const out = [];
+  for (const r of rounds || []) {
+    if (!r || r.void) continue;
+    const h = heightOf(String(r.roundId).toLowerCase());
+    if (!Number.isInteger(h)) continue;
+    for (const e of r.entries || []) {
+      if (!e || e.bot === true || !(BigInt(e.stakeMsat || 0n) > 0n)) continue;
+      if (!e.roundKey || String(e.player).toLowerCase() === String(e.roundKey).toLowerCase()) continue;
+      out.push({ height: h, identity: String(e.player).toLowerCase(), frontendPk: e.frontendPk || null, grossMsat: BigInt(e.stakeMsat) });
+    }
+  }
+  return out;
+}
+
+function setSharesAt(recipients, height, shareOf = () => 0) {
+  if (!Array.isArray(recipients) || !recipients.some((r) => r && (r.vesting || r.contribution))) return recipients;
+  const h = Number(height) || 0;
+  const now = recipients.map((r) => {
+    if (r.contribution) return Math.max(0, Math.min(CONTRIB_BPS_TOTAL, Number(shareOf(r)) || 0));
+    if (!r.vesting) return null;
+    const { targetBps, startHeight, days } = r.vesting;
+    const elapsed = h < startHeight ? 0 : Math.min(days, Math.floor((h - startHeight) / CONTRIB_DAY_BLOCKS));
+    return r.shareBps + Math.trunc(((targetBps - r.shareBps) * elapsed) / days);
+  });
+  const fixed = now.reduce((t, x) => t + (x === null ? 0 : x), 0);
+  const othersBase = recipients.reduce((t, r, i) => t + (now[i] === null ? r.shareBps : 0), 0);
+  const rest = Math.max(0, CONTRIB_BPS_TOTAL - fixed);
+  const out = recipients.map((r, i) => ({ recipientPk: r.recipientPk, label: r.label,
+    shareBps: now[i] !== null ? now[i] : (othersBase > 0 ? Math.floor((r.shareBps * rest) / othersBase) : 0) }));
+  const short = CONTRIB_BPS_TOTAL - out.reduce((t, x) => t + x.shareBps, 0);
+  const first = now.findIndex((x) => x === null);
+  if (short > 0 && first >= 0) out[first].shareBps += short;
+  return out;
+}
+
+function contributionProgress(a, { facts = [], height, network } = {}) {
+  const S = contributionScaleOf(network), h = Number(height);
+  const F = contributionFacts((facts || []).filter((f) => Number(f.height) <= h), a.siteKeys);
+  const mineFirsts = [...F.first.entries()].filter(([, f]) => f.mine && f.height >= a.startHeight);
+  const retained = mineFirsts.filter(([id, f]) => (F.later.get(id) || []).some((x) => x >= f.height + S.retentionBlocks)).length;
+  const W = a.tranches[0] ? a.tranches[0].windowBlocks : 12960;
+  const news = F.news.filter((n) => n.height >= Math.max(a.startHeight, h - W + 1));
+  const attributionBps = news.length ? Math.floor((news.filter((n) => n.mine).length * CONTRIB_BPS_TOTAL) / news.length) : 0;
+  const firstOf = new Map(), grossOf = new Map();
+  for (const r of [...(facts || [])].filter((f) => Number(f.height) <= h).sort((x, y) => Number(x.height) - Number(y.height))) {
+    const id = contribHexOf(r.identity), fk = r.frontendPk ? contribHexOf(r.frontendPk) : null;
+    if (!firstOf.has(id)) firstOf.set(id, fk);
+    if (fk) grossOf.set(fk, (grossOf.get(fk) || 0n) + BigInt(r.grossMsat || 0));
+  }
+  const firstsOf = new Map();
+  for (const fk of firstOf.values()) if (fk) firstsOf.set(fk, (firstsOf.get(fk) || 0) + 1);
+  const sites = a.siteKeys.map((k) => {
+    const kh = contribHexOf(k);
+    return { siteKey: kh, identities: firstsOf.get(kh) || 0, grossMsat: String(grossOf.get(kh) || 0n) };
+  });
+  return { scale: S, t1: { have: mineFirsts.length, need: S.t1Identities }, t2: { have: retained, need: S.t2Retained, afterBlocks: S.retentionBlocks },
+    attribution: { bps: attributionBps, floorBps: a.attributionFloorBps, windowBlocks: W }, sites };
+}
+
+// ---- arena-protocol/src/donation.js
+
+
+const DONATION_BPS_TOTAL = 10000;
+
+const upper = (c) => c >= 65 && c <= 90;
+const lower = (c) => c >= 97 && c <= 122;
+
+function canonicalLnurl(lnurl) {
+  let out = '';
+  for (let i = 0; i < lnurl.length; i++) {
+    const c = lnurl.charCodeAt(i);
+    out += upper(c) ? String.fromCharCode(c + 32) : lnurl[i];
+  }
+  return out;
+}
+
+function isMixedCase(lnurl) {
+  let hasUpper = false;
+  let hasLower = false;
+  for (let i = 0; i < lnurl.length; i++) {
+    const c = lnurl.charCodeAt(i);
+    if (upper(c)) hasUpper = true;
+    else if (lower(c)) hasLower = true;
+  }
+  return hasUpper && hasLower;
+}
+
+const RECIPIENT_KEY_BYTES = 33;
+const RECIPIENT_LABEL_MAX = 48;
+const isRecipientKey = (b) => b instanceof Uint8Array && b.length === RECIPIENT_KEY_BYTES && isCompressedPoint(b);
+const paysKeys = (recipients) => Array.isArray(recipients) && recipients.length > 0
+  && recipients.some((r) => r && r.recipientPk !== undefined);
+
+const isTwoSets = (r) => !!r && !Array.isArray(r) && Array.isArray(r.network) && Array.isArray(r.game);
+
+const donationSetPaysKeys = (recipients) => (isTwoSets(recipients)
+  ? paysKeys(recipients.network) && paysKeys(recipients.game) : paysKeys(recipients));
+
+function donationSetStands(recipients) {
+  if (!Array.isArray(recipients) || !recipients.length)
+    return { ok: false, why: 'a donation goes to a set, and this names nobody' };
+  if (donationSetPaysKeys(recipients)) return keySetStands(recipients);
+
+  let sum = 0;
+  const seen = new Set();
+  for (const [at, r] of recipients.entries()) {
+    if (!r || typeof r.lnurl !== 'string' || !r.lnurl.length)
+      return { ok: false, why: `recipient ${at} has no address to be paid at` };
+    if (!Number.isInteger(r.shareBps) || r.shareBps < 0)
+      return { ok: false, why: `recipient ${at} has no whole share in basis points` };
+
+    if (isMixedCase(r.lnurl))
+      return {
+        ok: false,
+        why: `recipient ${at} is mixed case, which bech32 does not allow in an address`,
+      };
+
+    const key = canonicalLnurl(r.lnurl);
+    if (seen.has(key))
+      return {
+        ok: false,
+        why: `${r.lnurl} is listed twice, which is one party with two shares`,
+      };
+    seen.add(key);
+    sum += r.shareBps;
+  }
+
+  if (sum !== DONATION_BPS_TOTAL)
+    return {
+      ok: false,
+      why: `those shares sum to ${sum} basis points and 22A says exactly `
+        + `${DONATION_BPS_TOTAL}: the player's donation is not what that set hands out`,
+    };
+  return { ok: true, why: `${recipients.length} recipients sharing exactly ${sum} basis points` };
+}
+
+const DONATION_SET_MAX_RECIPIENTS = 2048;
+function keySetStands(recipients) {
+  if (recipients.length > DONATION_SET_MAX_RECIPIENTS) return { ok: false, why: `a set of keys names at most ${DONATION_SET_MAX_RECIPIENTS} recipients, this one ${recipients.length}` };
+  let sum = 0;
+  const seen = new Set();
+  for (const [at, r] of recipients.entries()) {
+    if (!r || r.lnurl !== undefined)
+      return { ok: false, why: `recipient ${at} names an LNURL in a set of keys: a set pays keys or LNURLs, never both` };
+    if (!isRecipientKey(r.recipientPk))
+      return { ok: false, why: `recipient ${at} is no 33-byte compressed secp256k1 key` };
+    if (!Number.isInteger(r.shareBps) || r.shareBps < 0)
+      return { ok: false, why: `recipient ${at} has no whole share in basis points` };
+    if (typeof r.label !== 'string' || r.label.length > RECIPIENT_LABEL_MAX)
+      return { ok: false, why: `recipient ${at} has no label of at most ${RECIPIENT_LABEL_MAX} characters` };
+    const key = toHex(r.recipientPk);
+    if (seen.has(key)) return { ok: false, why: `key ${key.slice(0, 16)}… is listed twice, which is one party with two shares` };
+    seen.add(key);
+    sum += r.shareBps;
+    if (r.contribution !== undefined && r.contribution !== null) {
+      if (r.vesting) return { ok: false, why: `recipient ${at} vests and carries an agreement: one or the other` };
+      if (r.shareBps !== 0) return { ok: false, why: `recipient ${at} carries an agreement and starts at share 0, not ${r.shareBps}` };
+      const a = agreementStands(r.contribution.agreement);
+      if (!a.ok) return { ok: false, why: `recipient ${at}'s agreement: ${a.why}` };
+      if (toHex(r.contribution.agreement.recipientPk) !== toHex(r.recipientPk)) return { ok: false, why: `recipient ${at}'s agreement names another key` };
+      if (!(r.contribution.signature instanceof Uint8Array) || r.contribution.signature.length !== 64) return { ok: false, why: `recipient ${at}'s agreement carries no 64-byte signature of the contributor` };
+    }
+    if (r.vesting !== undefined && r.vesting !== null) {
+      const v = r.vesting;
+      if (!Number.isInteger(v.targetBps) || v.targetBps < 0 || v.targetBps > DONATION_BPS_TOTAL) return { ok: false, why: `recipient ${at} vests to no share in basis points` };
+      if (!Number.isInteger(v.startHeight) || v.startHeight < 0) return { ok: false, why: `recipient ${at} vests from no block height` };
+      if (!Number.isInteger(v.days) || v.days < 1 || v.days > 65535) return { ok: false, why: `recipient ${at} vests over no whole number of days (1-65535)` };
+    }
+  }
+  if (sum !== DONATION_BPS_TOTAL)
+    return { ok: false, why: `those shares sum to ${sum} basis points and 22A says exactly ${DONATION_BPS_TOTAL}` };
+  const vesting = recipients.filter((r) => r.vesting || r.contribution);
+  if (vesting.length) {
+    const target = vesting.reduce((t, r) => t + (r.vesting ? r.vesting.targetBps : agreementStands(r.contribution.agreement).targetBps), 0);
+    const others = recipients.filter((r) => !r.vesting && !r.contribution).reduce((t, r) => t + r.shareBps, 0);
+    if (target > DONATION_BPS_TOTAL) return { ok: false, why: `the vesting targets sum to ${target} basis points, more than ${DONATION_BPS_TOTAL}` };
+    if (target < DONATION_BPS_TOTAL && others === 0) return { ok: false, why: 'the vesting targets leave a rest and no other recipient holds a share to scale into it' };
+  }
+  return { ok: true, why: `${recipients.length} keys sharing exactly ${sum} basis points` };
+}
+
+const payeeOf = (r) => (r && r.recipientPk !== undefined ? { recipientPk: r.recipientPk, label: r.label } : { lnurl: r && r.lnurl });
+
+function splitDonation({ donationMsat, recipients }) {
+  if (isTwoSets(recipients)) return splitTwoSets({ donationMsat, networkSet: recipients.network, gameSet: recipients.game });
+  if (typeof donationMsat !== 'bigint')
+    return { owed: false, why: 'a donation is BigInt millisatoshi' };
+  if (donationMsat < 0n)
+    return { owed: false, why: 'a donation cannot be negative' };
+
+  if (donationMsat === 0n)
+    return {
+      owed: true,
+      shares: (Array.isArray(recipients) ? recipients : []).map((r) => ({
+        ...payeeOf(r), amountMsat: 0n,
+      })),
+      why: 'donations are off for this entry, and the set is irrelevant to it',
+    };
+
+  const stands = donationSetStands(recipients);
+  if (!stands.ok) return { owed: false, why: stands.why };
+
+  const shares = recipients.map((r) => ({
+    ...payeeOf(r),
+    amountMsat: (donationMsat * BigInt(r.shareBps)) / BigInt(DONATION_BPS_TOTAL),
+  }));
+
+  const handed = shares.reduce((sum, s) => sum + s.amountMsat, 0n);
+  shares[0].amountMsat += donationMsat - handed;
+
+  const total = shares.reduce((sum, s) => sum + s.amountMsat, 0n);
+  if (total !== donationMsat)
+    throw new Error(`donation split broken: ${total} of ${donationMsat}`);
+
+  return { owed: true, shares, why: `${donationMsat} split over ${shares.length} recipients` };
+}
+
+function splitTwoSets({ donationMsat, networkSet, gameSet }) {
+  if (typeof donationMsat !== 'bigint') return { owed: false, why: 'a donation is BigInt millisatoshi' };
+  if (donationMsat < 0n) return { owed: false, why: 'a donation cannot be negative' };
+  if (donationMsat > 0n && paysKeys(networkSet) !== paysKeys(gameSet))
+    return { owed: false, why: 'a round\'s two donation sets pay keys or LNURLs alike, never one of each' };
+  const protocolMsat = donationMsat / 2n;
+  const protocol = splitDonation({ donationMsat: protocolMsat, recipients: networkSet });
+  if (!protocol.owed) return { owed: false, why: `the protocol devs' set: ${protocol.why}` };
+  const game = splitDonation({ donationMsat: donationMsat - protocolMsat, recipients: gameSet });
+  if (!game.owed) return { owed: false, why: `the game dev's set: ${game.why}` };
+  const keyOf = (sh) => (sh.recipientPk instanceof Uint8Array ? `k:${toHex(sh.recipientPk)}` : `l:${canonicalLnurl(sh.lnurl)}`);
+  const merged = new Map();
+  for (const sh of [...protocol.shares, ...game.shares]) {
+    const k = keyOf(sh);
+    if (merged.has(k)) merged.get(k).amountMsat += sh.amountMsat;
+    else merged.set(k, { ...sh });
+  }
+  const shares = [...merged.values()];
+  const total = shares.reduce((t, sh) => t + sh.amountMsat, 0n);
+  if (total !== donationMsat) throw new Error(`two-set donation split broken: ${total} of ${donationMsat}`);
+  return { owed: true, shares, protocol: protocol.shares, game: game.shares, protocolMsat, gameMsat: donationMsat - protocolMsat,
+    why: `${donationMsat} msat: ${protocolMsat} to the protocol devs, ${donationMsat - protocolMsat} to the game dev, ${shares.length} recipient(s)` };
+}
+
+function donationOutputsExpected(entry, recipients) {
+  const named = (entry && entry.donationOutpoints) || [];
+  if (!entry || typeof entry.donationMsat !== 'bigint') return { ok: false, why: 'that entry names no donation' };
+  if (!donationSetPaysKeys(recipients)) {
+    if (named.length) return { ok: false, why: 'that round\'s donation set pays LNURLs, and the entry names donation outputs' };
+    return { ok: true, outputs: [], why: 'the set pays LNURLs: no output in the federation' };
+  }
+  const split = splitDonation({ donationMsat: entry.donationMsat, recipients });
+  if (!split.owed) return { ok: false, why: split.why };
+  const owed = split.shares.filter((sh) => sh.amountMsat > 0n);
+  if (named.length !== owed.length)
+    return { ok: false, why: `that entry names ${named.length} donation output(s) and its donation of ${entry.donationMsat} msat owes ${owed.length}` };
+  return { ok: true, outputs: owed.map((sh, i) => ({ outpoint: named[i], recipientPk: sh.recipientPk, amountMsat: sh.amountMsat })),
+    why: `${owed.length} donation output(s), ${entry.donationMsat} msat` };
+}
+
+function donationAfterFailures({ shares, failed = [] }) {
+  const out = new Set(failed);
+  const paid = [];
+  const unpaid = [];
+  for (const s of shares) (out.has(s.lnurl) ? unpaid : paid).push({ ...s });
+
+  return {
+    paid,
+    unpaid,
+    paidMsat: paid.reduce((sum, s) => sum + s.amountMsat, 0n),
+    unpaidMsat: unpaid.reduce((sum, s) => sum + s.amountMsat, 0n),
+    entryStands: true,
+    why: unpaid.length
+      ? `${unpaid.length} recipient(s) unreachable; their share is not redistributed`
+      : 'every recipient was paid its share',
+  };
+}
+
+const donatedMsat = (entries) =>
+  entries.filter((e) => !isRefund(e.outcome)).reduce((sum, e) => sum + e.donationMsat, 0n);
+
+function encodeDonationSet(recipients) {
+  const stands = donationSetStands(recipients);
+  if (!stands.ok) throw new Error(`that set does not stand: ${stands.why}`);
+  if (donationSetPaysKeys(recipients) && recipients.some((r) => r.vesting || r.contribution)) {
+    const w = new Writer();
+    w.u8(TYPE_DONATION_SET_KEYS_VESTING);
+    w.u16(PROTOCOL_VERSION);
+    w.vec(recipients, (r, ww) => { ww.bytes(r.recipientPk, RECIPIENT_KEY_BYTES); ww.u16(r.shareBps); ww.str(r.label);
+      if (r.vesting) { ww.u8(1); ww.u16(r.vesting.targetBps); ww.u32(r.vesting.startHeight); ww.u16(r.vesting.days); }
+      else if (r.contribution) { const ab = encodeContributionAgreement(r.contribution.agreement); ww.u8(2); ww.u16(ab.length); ww.bytes(ab, ab.length); ww.bytes(r.contribution.signature, 64); }
+      else ww.u8(0); });
+    return w.finish();
+  }
+  if (donationSetPaysKeys(recipients)) {
+    const w = new Writer();
+    w.u8(TYPE_DONATION_SET_KEYS);
+    w.u16(PROTOCOL_VERSION);
+    w.vec(recipients, (r, ww) => { ww.bytes(r.recipientPk, RECIPIENT_KEY_BYTES); ww.u16(r.shareBps); ww.str(r.label); });
+    return w.finish();
+  }
+
+  const w = new Writer();
+  w.u8(TYPE_DONATION_SET);
+  w.u16(PROTOCOL_VERSION);
+  w.vec(recipients, (r, ww) => {
+    ww.str(canonicalLnurl(r.lnurl));
+    ww.u16(r.shareBps);
+  });
+  return w.finish();
+}
+
+function decodeDonationSet(bytes) {
+  const r = new Reader(bytes);
+  const type = r.u8();
+  if (type === TYPE_DONATION_SET_KEYS) {
+    if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
+    const recipients = r.vec((rr) => ({ recipientPk: rr.bytes(RECIPIENT_KEY_BYTES), shareBps: rr.u16(), label: rr.str() }));
+    if (r.at !== bytes.length) throw new Error('trailing bytes after the donation set');
+    const stands = donationSetStands(recipients);
+    if (!stands.ok) throw new Error(`that set does not stand: ${stands.why}`);
+    return recipients;
+  }
+  if (type === TYPE_DONATION_SET_KEYS_VESTING) {
+    if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
+    const recipients = r.vec((rr) => {
+      const x = { recipientPk: rr.bytes(RECIPIENT_KEY_BYTES), shareBps: rr.u16(), label: rr.str() };
+      const has = rr.u8();
+      if (has > 2) throw new Error('an entry flag is 0, 1 (vesting) or 2 (a contribution agreement)');
+      if (has === 1) x.vesting = { targetBps: rr.u16(), startHeight: rr.u32(), days: rr.u16() };
+      if (has === 2) { const n = rr.u16(); x.contribution = { agreement: decodeContributionAgreement(rr.bytes(n)), signature: rr.bytes(64) }; }
+      return x;
+    });
+    if (r.at !== bytes.length) throw new Error('trailing bytes after the donation set');
+    if (!recipients.some((x) => x.vesting || x.contribution)) throw new Error('a vesting set names no vesting entry or agreement: it is the plain set');
+    const stands = donationSetStands(recipients);
+    if (!stands.ok) throw new Error(`that set does not stand: ${stands.why}`);
+    return recipients;
+  }
+  if (type !== TYPE_DONATION_SET) throw new Error('not a donation set');
+  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
+  const recipients = r.vec((rr) => ({ lnurl: rr.str(), shareBps: rr.u16() }));
+  if (r.at !== bytes.length) throw new Error('trailing bytes after the donation set');
+
+  const stands = donationSetStands(recipients);
+  if (!stands.ok) throw new Error(`that set does not stand: ${stands.why}`);
+
+  for (const [at, r] of recipients.entries())
+    if (r.lnurl !== canonicalLnurl(r.lnurl))
+      throw new Error(
+        `recipient ${at} is not canonical: a set has one encoding, and these `
+        + 'bytes are not it');
+
+  return recipients;
+}
+
+const donationSetId = (recipients) =>
+  taggedHash(TAG.donationSet, encodeDonationSet(recipients));
+
+function donationSetMatchesRound(contract, recipients) {
+  if (!contract || !(contract.donationSetId instanceof Uint8Array)
+      || contract.donationSetId.length !== 32)
+    return { ok: false, why: 'that round names no donation set' };
+
+  let id;
+  try { id = donationSetId(recipients); }
+  catch (e) { return { ok: false, why: e.message }; }
+
+  const same = bytesEqual(id, contract.donationSetId);
+  return same
+    ? { ok: true, why: 'that is the set this round named' }
+    : {
+      ok: false,
+      why: 'that set is not the one this round named, and 22A says it cannot '
+        + 'change after entry',
+    };
+}
+
+const VESTING_DAY_BLOCKS = 144;
+const VESTING_STEPS_BACK = 2;
+function vestedSetsNear(recipients, height, steps = VESTING_STEPS_BACK) {
+  const out = [], seen = new Set(), h = Number(height) || 0;
+  for (let k = 0; k <= steps; k++) {
+    const set = vestedShares(recipients, Math.max(0, h - k * VESTING_DAY_BLOCKS));
+    const key = Array.isArray(set) ? set.map((r) => r.shareBps).join(',') : String(k);
+    if (!seen.has(key)) { seen.add(key); out.push(set); }
+  }
+  return out;
+}
+function vestedShares(recipients, height, shareOf = undefined) {
+  if (Array.isArray(recipients) && recipients.some((r) => r && r.contribution)) return setSharesAt(recipients, height, shareOf || (() => 0));
+  if (!Array.isArray(recipients) || !recipients.some((r) => r && r.vesting)) return recipients;
+  const h = Number(height) || 0;
+  const now = recipients.map((r) => {
+    if (!r.vesting) return null;
+    const { targetBps, startHeight, days } = r.vesting;
+    const elapsed = h < startHeight ? 0 : Math.min(days, Math.floor((h - startHeight) / VESTING_DAY_BLOCKS));
+    return r.shareBps + Math.trunc(((targetBps - r.shareBps) * elapsed) / days);
+  });
+  const vested = now.reduce((t, x) => t + (x === null ? 0 : x), 0);
+  const othersBase = recipients.reduce((t, r) => t + (r.vesting ? 0 : r.shareBps), 0);
+  const rest = DONATION_BPS_TOTAL - vested;
+  const out = recipients.map((r, i) => ({ recipientPk: r.recipientPk, label: r.label,
+    shareBps: r.vesting ? now[i] : (othersBase > 0 ? Math.max(0, Math.floor((r.shareBps * rest) / othersBase)) : 0) }));
+  if (rest < 0) {
+    let excess = -rest;
+    for (let moved = true; excess > 0 && moved;) {
+      moved = false;
+      for (const [i, r] of recipients.entries()) {
+        if (excess <= 0) break;
+        if (!r.vesting || out[i].shareBps <= Math.max(0, r.vesting.targetBps)) continue;
+        out[i].shareBps -= 1; excess -= 1; moved = true;
+      }
+    }
+  }
+  let short = DONATION_BPS_TOTAL - out.reduce((t, x) => t + x.shareBps, 0);
+  for (let moved = true; short < 0 && moved;) {
+    moved = false;
+    for (const x of out) {
+      if (short >= 0) break;
+      if (x.shareBps > 0) { x.shareBps -= 1; short += 1; moved = true; }
+    }
+  }
+  const first = recipients.findIndex((r) => !r.vesting);
+  const to = first >= 0 ? first : 0;
+  if (short > 0) out[to].shareBps += short;
+  return out;
+}
+
 // ---- arena-protocol/src/contracts.js
 
 
@@ -1779,6 +2756,7 @@ function encodeEntryContract(e) {
   w.bytes32(e.claimKeyAttestationRef);
   const donations = e.donationOutpoints || [];
   if (!Array.isArray(donations)) throw new Error('donationOutpoints is a list of federation outpoints');
+  { const why = donationOutpointsRefusal(e.stakeMsat === 0n, donations.length); if (why) throw new Error(why); }
   if (donations.length) w.vec(donations, (o, ww) => writeOutpoint(ww, o, 'a donation outpoint'));
   if (e.pick !== undefined && e.pick !== null) {
     if (!Number.isInteger(e.pick) || e.pick < 0 || e.pick > 255) throw new Error('a pick is an outcome index, 0 to 255');
@@ -1818,10 +2796,11 @@ function encodeEntryContract(e) {
     w.bytes(e.frontendPk, 33);
   }
   if (e.items !== undefined && e.items !== null) {
-    if (!Array.isArray(e.items) || e.items.length < 1 || e.items.length > ENTRY_ITEMS_MAX) throw new Error(`an entry plays with 1 to ${ENTRY_ITEMS_MAX} items`);
+    if (!Array.isArray(e.items)) throw new Error(`an entry plays with 1 to ${ENTRY_ITEMS_MAX} items`);
+    { const why = entryItemsRefusal(e.items.length); if (why) throw new Error(why); }
     for (let i = 0; i < e.items.length; i++) {
       const it = e.items[i];
-      if (!it || typeof it.itemId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(it.itemId) || !(it.purchaseId instanceof Uint8Array) || it.purchaseId.length !== 32)
+      if (!it || typeof it.itemId !== 'string' || !ENTRY_ITEM_ID.test(it.itemId) || !(it.purchaseId instanceof Uint8Array) || it.purchaseId.length !== 32)
         throw new Error('an entry names an item by its id and the 32-byte id of the purchase that made it the player\'s');
       if (!(it.ownerSig instanceof Uint8Array) || it.ownerSig.length !== 64)
         throw new Error('an entry\'s item carries its owner\'s 64-byte signature (entryItemDigest)');
@@ -1872,6 +2851,8 @@ const BOT_MARKER = 0xaf;
 const COPIED_RUN_ENTRY_MARKER = 0xb1;
 const IDENTITY_ENTRY_MARKER = 0xb2;
 const ENTRY_ITEMS_MAX = 8;
+const ENTRY_ITEM_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const entryItemsRefusal = (count) => (count < 1 || count > ENTRY_ITEMS_MAX ? `an entry plays with 1 to ${ENTRY_ITEMS_MAX} items, this one ${count}` : null);
 
 const PICK_MARKER = 0xa7;
 const COMMIT_MARKER = 0xa8;
@@ -1889,6 +2870,22 @@ function writeOutpoint(w, o, name) {
 }
 
 const readOutpoint = (r) => ({ txid: r.bytes32(), outIdx: r.u64() });
+const OUTPOINT_BYTES = 32 + 8;
+
+const ENTRY_DONATION_OUTPOINTS_MAX = 2 * DONATION_SET_MAX_RECIPIENTS;
+const donationOutpointsRefusal = (free, count) => (count > ENTRY_DONATION_OUTPOINTS_MAX ? `an entry names at most ${ENTRY_DONATION_OUTPOINTS_MAX} donation outpoints, this one ${count}`
+  : free && count ? `a free entry names no donation outpoint, this one ${count}` : null);
+
+const tail = (b) => b === FEDERATION_MARKER || b === OPERATOR_MARKER || b === FRONTEND_MARKER || b === ITEMS_ENTRY_MARKER || b === RESERVE_ENTRY_MARKER || b === ATTEMPT_ENTRY_MARKER || b === COPIED_RUN_ENTRY_MARKER || b === IDENTITY_ENTRY_MARKER || b === BOT_MARKER;
+const ENTRY_STAKE_AT = 1 + 2 + 4 * 32;
+const ENTRY_FIXED_BYTES = ENTRY_STAKE_AT + 3 * 8 + 4 + 2 * 32 + STAKE_POINT_BYTES + 32 + 2 * OUTPOINT_BYTES + 32;
+
+function entryOutpointsRefusal(bytes) {
+  const at = ENTRY_FIXED_BYTES;
+  if (bytes.length < at + 2 || bytes[at] === PICK_MARKER || bytes[at] === COMMIT_MARKER || tail(bytes[at])) return null;
+  const free = bytes.subarray(ENTRY_STAKE_AT, ENTRY_STAKE_AT + 8).every((b) => b === 0);
+  return donationOutpointsRefusal(free, (bytes[at] << 8) | bytes[at + 1]);
+}
 
 function decodeEntryContract(bytes) {
   const r = new Reader(bytes);
@@ -1912,8 +2909,8 @@ function decodeEntryContract(bytes) {
     feeLockOutpoint: readOutpoint(r),
     claimKeyAttestationRef: r.bytes32(),
   };
-  const tail = (b) => b === FEDERATION_MARKER || b === OPERATOR_MARKER || b === FRONTEND_MARKER || b === ITEMS_ENTRY_MARKER || b === RESERVE_ENTRY_MARKER || b === ATTEMPT_ENTRY_MARKER || b === COPIED_RUN_ENTRY_MARKER || b === IDENTITY_ENTRY_MARKER || b === BOT_MARKER;
   if (r.at < bytes.length && bytes[r.at] !== PICK_MARKER && bytes[r.at] !== COMMIT_MARKER && !tail(bytes[r.at])) {
+    { const why = entryOutpointsRefusal(bytes); if (why) throw new Error(why); }
     e.donationOutpoints = r.vec(readOutpoint);
     if (!e.donationOutpoints.length) throw new Error('an empty list of donation outpoints is not written: these bytes are not an entry\'s one encoding');
   }
@@ -1945,8 +2942,15 @@ function decodeEntryContract(bytes) {
   }
   if (r.at < bytes.length && bytes[r.at] === ITEMS_ENTRY_MARKER) {
     r.u8();
-    e.items = r.vec((rr) => ({ itemId: rr.str(), purchaseId: rr.bytes32(), ownerSig: rr.bytes(64) }));
-    if (!e.items.length) throw new Error('an empty list of items is not written: these bytes are not an entry\'s one encoding');
+    const count = r.u16();
+    if (!count) throw new Error('an empty list of items is not written: these bytes are not an entry\'s one encoding');
+    { const why = entryItemsRefusal(count); if (why) throw new Error(why); }
+    e.items = [];
+    for (let i = 0; i < count; i++) {
+      const itemId = r.str();
+      if (!ENTRY_ITEM_ID.test(itemId)) throw new Error('an entry names an item by an id of 1 to 32 of a-z, 0-9 and "-"');
+      e.items.push({ itemId, purchaseId: r.bytes32(), ownerSig: r.bytes(64) });
+    }
   }
   if (r.at < bytes.length && bytes[r.at] === RESERVE_ENTRY_MARKER) {
     r.u8();
@@ -2152,278 +3156,6 @@ function entryFederation(round, entry) {
     return { ok: false, why: 'that entry names another federation than its round\'s, which takes one federation only' };
   return { ok: true, federationId: round.federationId };
 }
-
-// ---- arena-protocol/src/payout.js
-
-
-const DELIVERED = 'DELIVERED';
-const FAILED = 'FAILED';
-const FORFEIT = 'FORFEIT';
-const VOID = 'VOID';
-
-const ENTRY_VOID = 'ENTRY_VOID';
-
-const REFUNDS = [VOID, ENTRY_VOID];
-const isRefund = (outcome) => REFUNDS.includes(outcome);
-
-function withGoneStakes(entries, gone) {
-  const keys = gone instanceof Set ? gone : new Set(gone instanceof Map ? gone.keys() : (gone || []));
-  if (!keys.size) return entries;
-  const hexOf = (k) => (k instanceof Uint8Array ? toHex(k) : String(k).toLowerCase());
-  return entries.map((e) => (e && !isRefund(e.outcome) && keys.has(hexOf(e.pubkey || e.playerPubkey)) ? { ...e, outcome: ENTRY_VOID, stakeGone: true } : e));
-}
-
-function netStakeMsat(e) {
-  if (!e || typeof e.stakeMsat !== 'bigint' || typeof e.feeMsat !== 'bigint'
-      || typeof e.donationMsat !== 'bigint')
-    throw new Error('stakes must be BigInt millisatoshi, and an entry names its stake, its fee '
-      + 'and its donation: the net stake is the first less the other two (22A)');
-  const stake = e.stakeMsat;
-  const fee = e.feeMsat;
-  const donation = e.donationMsat;
-  if (stake < 0n || fee < 0n || donation < 0n)
-    throw new Error('a stake, a fee and a donation cannot be negative');
-  const net = stake - fee - donation;
-  if (net < 0n)
-    throw new Error(`a fee of ${e.feeMsat} and a donation of ${e.donationMsat} come out of a `
-      + `stake of ${e.stakeMsat}, and cannot come to more than it`);
-  return net;
-}
-
-function rankWeights(k) {
-  if (k <= 0) return [];
-  const w = [];
-  for (let i = 1; i <= k; i++) w.push(3n ** BigInt(i - 1) * 4n ** BigInt(k - i));
-  return w;
-}
-
-const payingRanks = (qualifiers) =>
-  qualifiers <= 0 ? 0 : Math.max(1, Math.ceil(qualifiers / 4));
-
-const remainderKey = (roundId, pubkey) => {
-  const w = new Writer();
-  w.bytes32(roundId);
-  w.bytes32(pubkey);
-  return bytesToBigInt(taggedHash(TAG.remainder, w.finish()));
-};
-function remainderOrder(roundId, entries) {
-  return entries
-    .map((e) => ({ e, key: remainderKey(roundId, e.pubkey) }))
-    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-    .map((x) => x.e);
-}
-
-const isQualifier = (e, minScore = 0) => e.outcome === DELIVERED && e.score >= minScore;
-
-const PAYOUT_SHARES_MAX = 10;
-const PAYOUT_SHARES_TOTAL = 10000;
-function payoutSharesFit(shares) {
-  if (!Array.isArray(shares) || shares.length < 1 || shares.length > PAYOUT_SHARES_MAX)
-    return { ok: false, why: `a top split names 1 to ${PAYOUT_SHARES_MAX} shares` };
-  for (let i = 0; i < shares.length; i++) {
-    const s = shares[i];
-    if (!Number.isInteger(s) || s < 1 || s > PAYOUT_SHARES_TOTAL)
-      return { ok: false, why: `a top split's share is a whole number of basis points, 1 to ${PAYOUT_SHARES_TOTAL}; place ${i + 1} names ${s}` };
-    if (i > 0 && s > shares[i - 1])
-      return { ok: false, why: `a top split never pays a lower place more: place ${i + 1} names ${s} bps after ${shares[i - 1]}` };
-  }
-  const sum = shares.reduce((t, s) => t + s, 0);
-  if (sum !== PAYOUT_SHARES_TOTAL) return { ok: false, why: `a top split's shares come to ${PAYOUT_SHARES_TOTAL} bps (the whole pot); these come to ${sum}` };
-  return { ok: true };
-}
-
-function computePayoutTable({ roundId, entries, minScore = 0, payoutShares = null, protocolVersion = null }) {
-  if (payoutShares !== null && payoutShares !== undefined) {
-    const fit = payoutSharesFit(payoutShares);
-    if (!fit.ok) throw new Error(fit.why);
-  }
-  const split = payoutShares !== null && payoutShares !== undefined;
-  const net = new Map(entries.map((e) => [e, netStakeMsat(e)]));
-
-  const activated = entries.filter((e) => !isRefund(e.outcome));
-  const pool = activated
-    .filter((e) => e.outcome === FAILED || e.outcome === FORFEIT)
-    .reduce((s, e) => s + net.get(e), 0n);
-
-  const salted = saltsTies(protocolVersion);
-  const tieKey = salted ? new Map(entries.map((e) => [e, remainderKey(roundId, e.pubkey)])) : null;
-  const qualifiers = activated
-    .filter((e) => isQualifier(e, minScore))
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      if (salted) {
-        const ka = tieKey.get(a), kb = tieKey.get(b);
-        if (ka !== kb) return ka < kb ? -1 : 1;
-      }
-      return compareBytes(a.pubkey, b.pubkey);
-    });
-
-  const keepsTheirStake = (e) => e.outcome === DELIVERED && e.score < minScore;
-  const settling = activated.filter((e) => !keepsTheirStake(e));
-
-  const payouts = new Map();
-  for (const e of activated) payouts.set(e, 0n);
-  for (const e of qualifiers) payouts.set(e, net.get(e));       // net stake back
-
-  const k = split ? Math.min(payoutShares.length, qualifiers.length)
-    : Math.min(payingRanks(qualifiers.length), qualifiers.length);
-
-  const weights = (split ? payoutShares.slice(0, k).map((s) => BigInt(s)) : rankWeights(k))
-    .map((w, i) => w * net.get(qualifiers[i]));
-  const total = weights.reduce((s, w) => s + w, 0n);
-
-  let reserveMsat = 0n;
-  if (splitsTies(protocolVersion)) {
-    const even = evenTieShares({ roundId, qualifiers, k, pool, net, split, payoutShares });
-    if (even) {
-      for (const [e, share] of even.shares) payouts.set(e, payouts.get(e) + share);
-      reserveMsat = even.reserveMsat;
-      const paid31 = [...payouts.values()].reduce((s, v) => s + v, 0n);
-      const staked31 = settling.reduce((s, e) => s + net.get(e), 0n);
-      if (qualifiers.length > 0 && paid31 + reserveMsat !== staked31)
-        throw new Error(`payout invariant broken: paid ${paid31} and ${reserveMsat} to the reserves against staked ${staked31}`);
-      return { pool, qualifiers: qualifiers.length, payingRanks: even.payingRanks, settling, activated, reserveMsat,
-        table: activated.map((e) => ({ pubkey: e.pubkey, amountMsat: payouts.get(e) })) };
-    }
-  }
-
-  let handed = 0n;
-  if (total > 0n && pool > 0n) {
-    for (let i = 0; i < k; i++) {
-      const share = (pool * weights[i]) / total;              // floor
-      payouts.set(qualifiers[i], payouts.get(qualifiers[i]) + share);
-      handed += share;
-    }
-    let left = pool - handed;
-    if (left > 0n) {
-      const order = remainderOrder(roundId, qualifiers.slice(0, k));
-      for (let i = 0; left > 0n; i = (i + 1) % order.length) {
-        payouts.set(order[i], payouts.get(order[i]) + 1n);
-        left -= 1n;
-      }
-      handed = pool;
-    }
-  }
-
-  const paid = [...payouts.values()].reduce((s, v) => s + v, 0n);
-  const staked = settling.reduce((s, e) => s + net.get(e), 0n);
-
-  if (qualifiers.length > 0 && paid !== staked)
-    throw new Error(`payout invariant broken: paid ${paid} against staked ${staked}`);
-
-  return {
-    pool,
-    qualifiers: qualifiers.length,
-    payingRanks: k,
-    settling,
-    activated,
-    reserveMsat: 0n,
-    table: activated.map((e) => ({ pubkey: e.pubkey, amountMsat: payouts.get(e) })),
-  };
-}
-
-function evenTieShares({ roundId, qualifiers, k, pool, net, split, payoutShares }) {
-  if (k === 0 || pool <= 0n) return null;
-  const groups = [];
-  for (let i = 0; i < qualifiers.length;) {
-    let j = i + 1;
-    while (j < qualifiers.length && qualifiers[j].score === qualifiers[i].score) j++;
-    if (i < k) groups.push({ from: i, members: qualifiers.slice(i, j) });
-    i = j;
-  }
-  if (!groups.some((g) => g.members.length > 1)) return null;
-  const placeW = split ? payoutShares.slice(0, k).map((s) => BigInt(s)) : rankWeights(k);
-  const wAt = (p) => (p < k ? placeW[p] : 0n);
-  const gcd = (a, b) => (b === 0n ? a : gcd(b, a % b));
-  const L = groups.reduce((l, g) => { const n = BigInt(g.members.length); return (l * n) / gcd(l, n); }, 1n);
-  const units = groups.map((g) => {
-    const n = BigInt(g.members.length);
-    let sumW = 0n; for (let p = g.from; p < g.from + g.members.length; p++) sumW += wAt(p);
-    const nets = g.members.reduce((s, e) => s + net.get(e), 0n);
-    return { g, n, weight: (sumW * (L / n)) * nets };
-  });
-  const total = units.reduce((s, u) => s + u.weight, 0n);
-  if (total <= 0n) return null;
-  const shares = new Map();
-  let handed = 0n, reserveMsat = 0n;
-  const untied = [];
-  for (const u of units) {
-    const share = (pool * u.weight) / total;
-    handed += share;
-    if (u.n === 1n) { shares.set(u.g.members[0], share); untied.push(u.g.members[0]); continue; }
-    const each = share / u.n;
-    for (const e of u.g.members) shares.set(e, each);
-    reserveMsat += share - each * u.n;   // the odd msat of the tie's division: the reserves', no player's
-  }
-  let left = pool - handed;
-  if (left > 0n) {
-    const paidUntied = untied.filter((e) => wAt(qualifiers.indexOf(e)) > 0n);
-    if (!paidUntied.length) { reserveMsat += left; left = 0n; }
-    else {
-      const order = remainderOrder(roundId, paidUntied);
-      for (let i = 0; left > 0n; i = (i + 1) % order.length) { shares.set(order[i], shares.get(order[i]) + 1n); left -= 1n; }
-    }
-  }
-  const payingRanks = Math.max(k, ...groups.map((g) => g.from + g.members.length));
-  return { shares, reserveMsat, payingRanks };
-}
-
-function encodePayoutTable({ roundId, table }) {
-  const w = new Writer();
-  w.u8(TYPE_PAYOUT_TABLE);
-  w.u16(PROTOCOL_VERSION);
-  w.bytes32(roundId);
-  const rows = [...table].sort((a, b) => compareBytes(a.pubkey, b.pubkey));
-  w.vec(rows, (row, ww) => {
-    ww.bytes32(row.pubkey);
-    ww.u64(row.amountMsat);
-  });
-  return w.finish();
-}
-
-function decodePayoutTable(bytes) {
-  const r = new Reader(bytes);
-  if (r.u8() !== TYPE_PAYOUT_TABLE) throw new Error('not a payout table');
-  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
-  const roundId = r.bytes32();
-  const table = r.vec((rr) => ({ pubkey: rr.bytes32(), amountMsat: rr.u64() }));
-  if (r.at !== bytes.length) throw new Error('trailing bytes after the payout table');
-  return { roundId, table };
-}
-
-const payoutTableId = (t) => taggedHash(TAG.payoutTable, encodePayoutTable(t));
-
-function noQuorumOutcome({ signatures, needed, equivocationProven, state }) {
-  if (!Number.isInteger(signatures) || signatures < 0)
-    throw new Error('signatures is a count of committee members, and cannot be negative');
-  if (!Number.isInteger(needed) || needed <= 0)
-    throw new Error('the threshold is a positive count of committee members');
-
-  if (state === 'FINAL')
-    return {
-      outcome: null,
-      why: 'that result is already FINAL, and a later failure does not erase it: '
-        + 'VOID is reachable only from PROVISIONAL',
-    };
-
-  if (signatures >= needed)
-    return { outcome: null, why: `the committee agreed: ${signatures} of ${needed}` };
-
-  if (equivocationProven === true)
-    return {
-      outcome: FORFEIT,
-      why: `no quorum at ${signatures} of ${needed}, and the player signed two `
-        + 'chains: 13B forfeits the entry',
-    };
-
-  return {
-    outcome: VOID,
-    why: `no quorum at ${signatures} of ${needed}, and nothing shows the player `
-      + 'caused it: the fault is the operator side and the stake goes back',
-  };
-}
-
-const SETTLEMENT_THRESHOLD = 5;
 
 // ---- arena-protocol/src/market-check.js
 
@@ -3425,6 +4157,17 @@ function dayEntryPlayerHolds({ entryId, playerPubkey, proof, verify }) {
   try { return !!verify(proof.subarray(64), dayEntryPlayerDigest(entryId), playerPubkey); } catch { return false; }
 }
 
+const POCKET_ENTRY_TAG = 'ARENA/v1/PocketEntry';
+const pocketEntryDigest = (entryId) => {
+  if (!(entryId instanceof Uint8Array) || entryId.length !== 32) throw new Error('an entry id is 32 bytes');
+  return taggedHash(POCKET_ENTRY_TAG, entryId);
+};
+const playerSigOf = (proof) => (proof instanceof Uint8Array && proof.length === DAY_ENTRY_PROOF_BYTES ? proof.slice(64) : null);
+function pocketEntryHolds({ entryId, playerPubkey, sig, verify }) {
+  if (!(sig instanceof Uint8Array) || sig.length !== 64 || !(playerPubkey instanceof Uint8Array) || playerPubkey.length !== 32) return false;
+  try { return !!verify(sig, pocketEntryDigest(entryId), playerPubkey); } catch { return false; }
+}
+
 const REVEAL_PROOF_TAG = 'ARENA/v1/RevealProof';
 const requiresRevealProof = requiresEntryProof;
 const UNSIGNED_REVEAL_GAMES = Object.freeze(['8842175c7ff0a02d32f20686f50fc847f5d1dba2dd55729eca45c0d78f138ccf']);
@@ -4138,6 +4881,8 @@ const signedBatchOf = (b, sign) => joinSignedBatch(encodeInputBatch(b), sign(bat
 
 
 const GENESIS = new Uint8Array(32);
+
+const RUN_MAX_BATCH_BYTES = 8 * 1024 * 1024;
 
 const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
@@ -6462,6 +7207,11 @@ function escrowReleaseLeaf({ panelA, panelB }) {
   return cat(panelCount(panelA, OP_NUMEQUALVERIFY), panelCount(panelB, OP_NUMEQUAL));
 }
 
+function escrowLeafOfRelease(leaf, holdBlocks) {
+  const wait = relativeLock(holdBlocks);
+  return leaf.length > wait.length && wait.every((b, i) => leaf[i] === b) ? leaf.slice(wait.length) : null;
+}
+
 function returnLeaf({ ownerKey, bondMaturity, returnBlocks }) {
   if (!isKey32(ownerKey)) throw new TypeError('the hold\'s return is signed by the owner key (32 bytes)');
   return cat(relativeLock(returnBlocks), recoveryLeaf(ownerKey, blockHeight(bondMaturity)));
@@ -8767,6 +9517,22 @@ function encodeSeatingCertificate({ roundId, role, seated, signatures, seen = nu
   if (carriesPresigs) w.vec([...presigs].sort(presigOrder), (x, ww) => { ww.bytes32(x.nodePubkey); ww.bytes32(x.txid); ww.u32(x.vout); ww.bytes(x.signature, 65); });
   return w.finish();
 }
+function seatingNamed(bytes) {
+  const r = new Reader(bytes);
+  if (r.u8() !== TYPE_SEATING) throw new Error('that is not a SEATING');
+  if (!speaksVersion(r.u16())) throw new Error('a SEATING of another protocol version');
+  const roundId = r.bytes32(), role = roleOfSeat(r.u8());
+  if (!role) throw new Error('a SEATING for no role');
+  return { roundId, role };
+}
+function seatingBytes({ seated, signatures, seen = null, justifications = null, presigs = null }) {
+  const sum = (list, of) => (list || []).reduce((n, x) => n + of(x), 2), key = () => 32, signed = () => 96;
+  const step = (j) => sum(j.of, key) + sum(j.silent ? j.present : j.seated, key) + 129 + (j.silent ? sum(j.leftOut, key) : 0) + (j.prior ? 64 : 0);
+  const body = 36 + sum(seated, key) + sum(signatures, signed);
+  const lists = seen ? sum(seen, (g) => sum(g.present, key) + sum(g.leftOut, key) + sum(g.signatures, signed)) : 0;
+  const why = (justifications || []).length || (presigs || []).length ? sum(justifications, (x) => justificationChain(x.justification).reduce((n, j) => n + step(j), 32)) : 0;
+  return body + lists + why + ((presigs || []).length ? sum(presigs, () => 133) : 0);
+}
 function decodeSeatingCertificate(bytes) {
   const r = new Reader(bytes);
   if (r.u8() !== TYPE_SEATING) throw new Error('that is not a SEATING');
@@ -8864,12 +9630,127 @@ function checkSeatingPresigs(certificate, plan, presigStands) {
 }
 function strictlyOrdered(list) { return list.every((x, i) => i === 0 || presigOrder(list[i - 1], x) < 0); }
 
+function stepsOf(to, j) {
+  const path = [to, ...justificationChain(j).map((s) => listOf(s.of))];
+  return new Set(path.flatMap((on, i) => path.slice(i + 1).filter((from) => from !== on).map((from) => `${on}|${from}`)));
+}
+const between = (lists) => (s) => s.split('|').every((l) => lists.has(l));
+const holdsAll = (a, b) => [...a].every((x) => b.has(x));
+const listsOf = (held) => new Set(held.map((x) => listOf(x.seated)));
+function seatingSteps(c, held) {
+  const among = between(listsOf(held));
+  return new Set((c.justifications || []).flatMap((x) => [...stepsOf(listOf(c.seated), x.justification)].filter(among).map((s) => `${toHex(x.nodePubkey)}|${s}`)));
+}
+function signaturesOf(copies) {
+  const out = new Map(copies[0].seated.map((k) => [toHex(k), []]));
+  for (const of of copies) {
+    const last = (list) => new Map((list || []).map((x) => [toHex(x.nodePubkey), x])), signed = last(of.signatures), justified = last(of.justifications), list = listOf(of.seated);
+    for (const [k, mine] of out) {
+      const x = signed.get(k);
+      if (!x) continue;
+      const why = justified.get(k) || null, steps = stepsOf(list, why && why.justification);
+      if (!mine.some((y) => holdsAll(steps, y.steps))) out.set(k, [...mine.filter((y) => !holdsAll(y.steps, steps)), { k, x, why, steps, of }]);
+    }
+  }
+  return out;
+}
+function stepsInBounds({ seated, justifications }) {
+  const list = justifications || [], most = 2 * seated.length;
+  return list.length <= seated.length && list.every((x) => justificationChain(x.justification).every((s) => s.of.length < most && (s.silent || s.seated.length < most)));
+}
+const seenKeys = (c) => (c.seen || []).reduce((n, g) => n + g.present.length + g.leftOut.length, 0);
+const SEATING_SIGNATURES_MOST = 4;
+const SEEN_KEYS_LARGE = 512;
+function seatingBrings(c, held) {
+  const long = held.filter((x) => x.seated.length === c.seated.length);
+  if (!long.length) return 2;
+  const list = listOf(c.seated), copies = long.filter((x) => listOf(x.seated) === list);
+  if (!copies.length) return 2;
+  if (!stepsInBounds(c)) return 0;
+  const shortest = Math.min(...copies.map(seenKeys));
+  const known = new Set(held.flatMap((x) => [...seatingSteps(x, held)]));
+  if ([...seatingSteps(c, held)].some((s) => !known.has(s))) return 2;
+  if (shortest > SEEN_KEYS_LARGE && 2 * seenKeys(c) <= shortest) return 1;
+  const kept = signaturesOf(copies);
+  return [...signaturesOf([c])].some(([k, sigs]) => kept.get(k).length < SEATING_SIGNATURES_MOST && sigs.some((x) => !kept.get(k).some((y) => holdsAll(x.steps, y.steps)))) ? 1 : 0;
+}
+function seatingMoved(a, b, held = [a, b]) {
+  const x = listOf(a.seated), y = listOf(b.seated), inB = new Set(b.seated.map(toHex));
+  const shared = a.seated.map(toHex).filter((k) => inB.has(k)), steps = new Set(held.flatMap((c) => [...seatingSteps(c, [a, b])]));
+  const went = (to, from) => { const n = shared.filter((k) => steps.has(`${k}|${to}|${from}`)).length; return n > 1 && 2 * n > shared.length; };
+  return Number(went(x, y)) - Number(went(y, x));
+}
+function seatingLater(rank, a, b, held = [a, b]) {
+  const x = a.seated.map(toHex), y = b.seated.map(toHex);
+  if (!a.seen || !b.seen) return seatingBefore(rank, y, x);
+  const moved = seatingMoved(a, b, held);
+  if (moved) return moved > 0;
+  const part = (p, q) => p.every((k) => q.includes(k));
+  if (!part(x, y) && !part(y, x) && (seatingBefore(rank, y, x) || seatingBefore(rank, x, y))) return seatingBefore(rank, y, x);
+  return seatingIdBelow(toHex(seatingId(a)), toHex(seatingId(b)));
+}
+function seatingStanding(rank, held) {
+  const one = [...new Map(held.map((c) => [listOf(c.seated), c])).values()];
+  return one.find((a) => one.every((b) => a === b || seatingLater(rank, a, b, held)))
+    || one.reduce((a, b) => (seatingIdBelow(toHex(seatingId(b)), toHex(seatingId(a))) ? b : a));
+}
+function seatingCopies(copies, held, fits = () => true) {
+  const among = between(listsOf(held)), counts = (x) => [...x.steps].filter(among).length, text = (x) => [...x.steps].sort().join();
+  const size = (x) => (x.why ? seatingBytes({ seated: [], signatures: [], justifications: [x.why] }) : 0);
+  const kept = [...signaturesOf(copies).values()].flatMap((sigs) => {
+    const known = new Set();
+    return sigs.sort((a, b) => counts(b) - counts(a) || a.steps.size - b.steps.size || (text(a) < text(b) ? -1 : 1)).filter((x, i) => {
+      const steps = [...x.steps].filter(among), adds = steps.some((s) => !known.has(s));
+      for (const s of steps) known.add(s);
+      return adds || i < SEATING_SIGNATURES_MOST;
+    }).map((x, i) => ({ ...x, i }));
+  }).sort((a, b) => a.i - b.i || Number(counts(b) > 0) - Number(counts(a) > 0) || size(a) - size(b));
+  const made = ({ c, at }) => {
+    const row = c.seated.map((k) => at.get(toHex(k))), why = row.flatMap((x) => x.why || []);
+    return { ...c, signatures: row.map((x) => x.x), justifications: why.length ? why : null };
+  };
+  const asItCame = (c) => ({ c, at: new Map([...signaturesOf([c])].map(([k, [x]]) => [k, x])), set: new Set() });
+  const rows = [asItCame(copies.filter((c) => c.seen).reduce((a, b) => (seenKeys(b) < seenKeys(a) ? b : a)))];
+  for (const x of kept) {
+    const there = rows.find((r) => holdsAll(x.steps, r.at.get(x.k).steps));
+    if (there) { there.set.add(x.k); continue; }
+    const put = (r) => {
+      const at = new Map(r.at).set(x.k, x);
+      if (r.set.has(x.k) || !fits(made({ c: r.c, at }))) return false;
+      r.at = at; r.set.add(x.k);
+      return true;
+    };
+    if (rows.some(put)) continue;
+    const next = { ...rows[0], set: new Set() };
+    if (put(next)) rows.push(next);
+    else if (x.of.seen) rows.push({ ...asItCame(x.of), set: new Set(rows[0].at.keys()) });
+    else return seatingCopies(copies.filter((c) => c !== x.of), held, fits);
+  }
+  return rows.map(made);
+}
+function seatingProofs(held) {
+  const lists = new Set(), known = new Set();
+  return held.filter((c) => {
+    const list = listOf(c.seated), lacks = [...seatingSteps(c, held)].filter((s) => !known.has(s)), first = !lists.has(list);
+    lists.add(list);
+    for (const s of lacks) known.add(s);
+    return first || lacks.length > 0;
+  });
+}
+
+const justificationLists = (j) => justificationChain(j).filter((s) => s.silent);
+const certificateLists = ({ seen, justifications }) => [...(seen || []), ...(justifications || []).flatMap((x) => justificationLists(x.justification))];
+function listsOfRound(lists, drawn, out) {
+  const only = (keys, of) => { const read = new Set(); return keys.every((k) => { const hex = typeof k === 'string' ? k : toHex(k); return !read.has(hex) && !!read.add(hex) && of(hex); }); };
+  return lists.every((l) => only(l.present, (k) => drawn.has(k) || out.has(k)) && only(l.leftOut, (k) => out.has(k)));
+}
+
 function judgeOf(certs, check, presented) {
   const { roundId, role } = certs[0].seating;
   const ctx = { roundId, role, drawn: check.drawn, slots: check.slots, verify: check.verify };
   const rank = new Map(check.drawn.map((k, i) => [toHex(k), i]));
   const pool = [], lasts = [], sigs = new Map();
-  if (!certs.every((v) => v.seating.seen)) return { pool, excused: () => false, doubles: () => [] };
+  if (!certs.every((v) => v.seating.seen)) return { pool, joined: () => false, doubles: () => [] };
   const ids = new Map();
   const sid = (list) => { const l = listOf(list); if (!ids.has(l)) ids.set(l, toHex(seatingId({ roundId, role, seated: list }))); return ids.get(l); };
   const record = (node, seated, hash, signature) => {
@@ -8902,17 +9783,14 @@ function judgeOf(certs, check, presented) {
     if (x.justification && verifyJustification(x.justification, { ...ctx, signer: x.nodePubkey, onto: x.seated }).ok) addBound(x.nodePubkey, x.seated, x.justification, x.signature);
     else record(x.nodePubkey, x.seated, hash, x.signature);
   }
-  const excused = (node, a, b) => {
-    const ah = a.map(toHex), bh = b.map(toHex);
-    const [from, to] = seatingBefore(rank, ah, bh) ? [a, b] : seatingBefore(rank, bh, ah) ? [b, a] : [null, null];
-    if (!from) return false;   // neither comes before the other: no chain joins them
-    const f = listOf(from), t = sid(to);
-    return lasts.some((e) => e.node === node && e.to === t && justificationChain(e.j).some((s) => listOf(s.of) === f));
-  };
+  const reach = (node, list) => { const to = sid(list);
+    return [to, ...lasts.filter((e) => e.node === node && e.to === to).flatMap((e) => justificationChain(e.j).map((s) => sid(s.of)))]; };
+  const joined = (node, a, b) => { const on = new Set(reach(node, a)); return reach(node, b).some((x) => on.has(x)); };
   const doubles = () => [...sigs.values()].filter((s) => s.by.size > 1).map((s) => ({ node: s.node, seated: s.seated, signatures: [...s.by.values()].slice(0, 2) }));
-  return { pool, excused, doubles };
+  return { pool, joined, doubles };
 }
 
+const ordered = (rank, a, b) => seatingBefore(rank, a.map(toHex), b.map(toHex)) || seatingBefore(rank, b.map(toHex), a.map(toHex));
 function seatingEquivocation(a, b, check, presented = []) {
   const x = verifySeating(a, check), y = verifySeating(b, check);
   if (!x.ok) return { ok: false, why: `the first seating does not stand: ${x.why}` };
@@ -8922,16 +9800,17 @@ function seatingEquivocation(a, b, check, presented = []) {
   const inB = new Set(y.seating.seated.map(toHex));
   const both = x.seating.seated.filter((k) => inB.has(toHex(k)));
   if (!both.length) return { ok: false, why: 'those seatings share no signer' };
-  const { pool, excused: hasChain, doubles } = judgeOf([x, y], check, presented);
+  const { pool, joined, doubles } = judgeOf([x, y], check, presented);
+  const rank = new Map(check.drawn.map((k, i) => [toHex(k), i]));
   const doubleSigned = doubles();
-  const twice = new Set(doubleSigned.map((d) => toHex(d.node)));
-  const clears = (h, s1, s2) => !twice.has(h) && hasChain(h, s1, s2);
+  const clears = (h, s1, s2) => ordered(rank, s1, s2) || joined(h, s1, s2);
   const proved = new Map(), excused = new Map(), signedTwice = [], seen = new Set();
   for (const k of both) (clears(toHex(k), x.seating.seated, y.seating.seated) ? excused : proved).set(toHex(k), k);
   for (const [certificate, v] of [['a', x], ['b', y]]) {
     const c = listOf(v.seating.seated);
     for (const e of pool) {
       if (listOf(e.j.of) !== c) continue;
+      if (e.j.silent) continue;
       const m = toHex(e.j.member);
       if (clears(m, v.seating.seated, e.j.seated)) { excused.set(m, e.j.member); continue; }
       if (!proved.has(m)) proved.set(m, e.j.member);
@@ -8960,12 +9839,14 @@ function seatingSignedTwice(cert, { node, seated, signature, justification = nul
   if (bound) { try { hash = justification ? justificationHash(encodeJustification(justification)) : jh || justificationHash(null); } catch (e) { return { ok: false, why: `that justification: ${e.message}` }; } }
   let good = false; try { good = check.verify(signature, bound ? seatingSignedId({ roundId, role, seated }, hash) : seatingId({ roundId, role, seated }), node); } catch { good = false; }
   if (!good) return { ok: false, why: bound ? 'that signature is not the node\'s over the second seating, binding that justification' : 'that signature is not the node\'s over the second seating' };
-  if (!bound) return { ok: true, node, roundId, role };
-  const { excused, doubles } = judgeOf([x], check, [{ nodePubkey: node, seated, signature, justification, justificationHash: hash }, ...(presented || [])]);
+  const inOrder = { ok: false, why: 'the two seatings are ordered: the later stands (kanban #6477)' };
+  if (!bound) return ordered(rank, x.seating.seated, seated) ? inOrder : { ok: true, node, roundId, role };
+  const { joined, doubles } = judgeOf([x], check, [{ nodePubkey: node, seated, signature, justification, justificationHash: hash }, ...(presented || [])]);
   const d = doubles().find((s) => toHex(s.node) === h);
   if (d) return { ok: true, node, roundId, role, double: true, seated: d.seated };
   if (same) return { ok: false, why: 'that is the certified seating, signed once' };
-  if (excused(h, x.seating.seated, seated)) return { ok: false, why: 'it carries a justification for every step between the two seatings: each one it left could never stand when it signed the next' };
+  if (ordered(rank, x.seating.seated, seated)) return inOrder;
+  if (joined(h, x.seating.seated, seated)) return { ok: false, why: 'it carries a justification for every step between the two seatings: each one it left could never stand when it signed the next' };
   return { ok: true, node, roundId, role };
 }
 
@@ -9618,6 +10499,9 @@ function checkAbsenceProof(claims, { census = null, window, certOf, drawOf, veri
 
 const PAYOUT_MARK = Object.freeze([0x41, 0x52, 0x4e, 0x02]);
 const PAYOUT_DUST_SATS = 330n;
+const PAYOUT_RATE_MOST = 100n;
+const payoutRate = (startRate) => (startRate > PAYOUT_RATE_MOST ? PAYOUT_RATE_MOST : startRate);
+const payoutTooDear = ({ feeSats, paidSats }) => feeSats * 10n > paidSats;
 const RESERVES_TAG = 'ARENA/v1/SlashReserves';
 const is32Payout = (b) => b instanceof Uint8Array && b.length === 32;   // kanban #5392: its own name - the client bundle joins modules and contracts.js has an is32 at the top level
 function payoutDustSats(script) {
@@ -9646,29 +10530,39 @@ function reservesOutput({ censusKey }, curve) {
   return leafOutput(Uint8Array.from([0x20, ...taggedHash(RESERVES_TAG, new Uint8Array(0)), 0x75, 0x20, ...censusKey, 0xac]), curve);
 }
 
-function servedFilePayoutSpend({ escrow, proofId, due, reservesMsat, change, reserves, feeSats }) {
-  if (typeof feeSats !== 'bigint' || feeSats < 0n) return { ok: false, why: 'the fee is BigInt satoshi' };
+const payoutOutBytes = (scriptBytes) => 8 + 1 + scriptBytes;
+function payoutVsize({ payees, scriptBytes, witness }) {
+  const base = 4 + 1 + 41 + compactSize(payees + 2).length + payoutOutBytes(38) + 9 * payees + scriptBytes + payoutOutBytes(34) + 4;
+  const signed = 2 + compactSize(witness.length).length + witness.reduce((n, item) => n + compactSize(item.length).length + item.length, 0);
+  return Math.ceil((4 * base + signed) / 4);
+}
+
+function servedFilePayoutSpend({ escrow, proofId, due, reservesMsat, change, reserves, feeSats: fee, leastRest = PAYOUT_DUST_SATS }) {
+  if (typeof fee !== 'function' && (typeof fee !== 'bigint' || fee < 0n)) return { ok: false, why: 'the fee is BigInt satoshi' };
   const outputs = [{ value: 0n, script: Uint8Array.from([0x6a, 36, ...PAYOUT_MARK, ...(typeof proofId === 'string' ? fromHex(proofId) : proofId)]) }];
-  const paid = [], skipped = [];
-  let out = 0n;
+  const paid = [], skipped = [], ownScripts = [toHex(change.script), toHex(reserves.script)];
+  let out = 0n, scriptBytes = 0;
   for (const d of due) {
     const sats = BigInt(d.msat) / 1000n;
     const floor = payoutDustSats(String(d.payTo));
     if (floor === null) { skipped.push({ ticket: String(d.ticket), why: 'its payTo is no standard output script' }); continue; }
+    if (ownScripts.includes(String(d.payTo).toLowerCase())) { skipped.push({ ticket: String(d.ticket), why: 'its payTo is the escrow\'s own script' }); continue; }
     if (sats < floor) continue;
-    outputs.push({ value: sats, script: fromHex(String(d.payTo)) }); paid.push(String(d.ticket)); out += sats;
+    outputs.push({ value: sats, script: fromHex(String(d.payTo)) }); paid.push(String(d.ticket)); out += sats; scriptBytes += outputs[outputs.length - 1].script.length;
   }
+  const feeSats = typeof fee === 'function' ? fee({ payees: paid.length, scriptBytes }) : fee;
   const rest = escrow.value - out - feeSats;
   if (rest < 0n) return { ok: false, why: `${out} sat and a ${feeSats} sat fee out of an escrow of ${escrow.value}` };
   const closing = reservesMsat !== null && reservesMsat !== undefined;
   if (!paid.length && !closing) return { ok: false, due: false, skipped, why: 'no claim is due' };
-  if (rest >= PAYOUT_DUST_SATS) outputs.push({ value: rest, script: closing ? reserves.script : change.script });
+  const kept = rest >= (closing ? PAYOUT_DUST_SATS : leastRest);
+  if (kept) outputs.push({ value: rest, script: closing ? reserves.script : change.script });
   const tx = { version: 2, locktime: 0, inputs: [{ txid: escrow.txid, vout: escrow.vout, sequence: escrow.sequence || 0xfffffffd }], outputs };
   const prevouts = [{ value: escrow.value, script: escrow.script }];
   const digest = tapSighash({ ...tx, prevouts, inputIndex: 0, leafHash: escrow.leafHash });
   const w = new Writer();
   for (const o of outputs) { w.u64(o.value); w.u16(o.script.length); w.bytes(o.script, o.script.length); }
-  return { ok: true, tx, prevouts, digest, paid, skipped, closing, outputsId: toHex(taggedHash('ARENA/v1/SlashPayoutOutputs', w.finish())) };
+  return { ok: true, tx, prevouts, digest, paid, skipped, closing, changeVout: kept && !closing ? outputs.length - 1 : null, outputsId: toHex(taggedHash('ARENA/v1/SlashPayoutOutputs', w.finish())) };
 }
 
 function reservesSpendStands({ outputs, proposals }) {
@@ -9888,6 +10782,25 @@ function slashClaimTimeDigest({ slashId, ticketId, atMs }) {
   const m = new Uint8Array(72); m.set(id, 0); m.set(t, 32); new DataView(m.buffer).setBigUint64(64, BigInt(atMs));
   return taggedHash(SLASH_CLAIM_TIME_TAG, m);
 }
+const SLASH_CLAIM_WORD_TAG = 'ARENA/v1/SlashClaimWord';
+function slashClaimWordDigest({ slashId, ticketId }) {
+  const id = fromHex(slashId), t = fromHex(ticketId);
+  if (!sfIs32(id) || !sfIs32(t)) throw new Error('a claim word names a 32-byte slash id and a 32-byte ticket id');
+  const m = new Uint8Array(64); m.set(id, 0); m.set(t, 32);
+  return taggedHash(SLASH_CLAIM_WORD_TAG, m);
+}
+const SLASH_CLAIM_LOCKED_TAG = 'ARENA/v1/SlashClaimLocked';
+function slashClaimLockedDigest({ slashId, ticketId, statement, lockedMsat }) {
+  const id = fromHex(slashId), t = fromHex(ticketId), st = fromHex(statement);
+  if (!sfIs32(id) || !sfIs32(t) || !sfIs32(st)) throw new Error('an attestation names a 32-byte slash id, a 32-byte ticket id and a 32-byte statement hash');
+  const m = new Uint8Array(104); m.set(id, 0); m.set(t, 32); m.set(st, 64); new DataView(m.buffer).setBigUint64(96, BigInt(lockedMsat));
+  return taggedHash(SLASH_CLAIM_LOCKED_TAG, m);
+}
+const slashClaimOrder = (a, b) => (Number(a.atMs) - Number(b.atMs)) || (a.payTo < b.payTo ? -1 : a.payTo > b.payTo ? 1 : 0);
+function ticketLiveAt(ticket, slash) {
+  const at = slashOffenceT(slash);
+  return at !== null && Number(ticket.issuedMs) > 0 && Number(ticket.issuedMs) <= at && Number(ticket.expiryMs) > at;
+}
 function slashClaimStands({ claim, slash, lockedMsat = () => 0n, verify }) {
   const t = claim && claim.ticket;
   if (!t) return { ok: false, why: 'no pocket ticket' };
@@ -9895,7 +10808,7 @@ function slashClaimStands({ claim, slash, lockedMsat = () => 0n, verify }) {
   const at = slashOffenceT(slash), issued = t.issuedMs;
   if (at === null) return { ok: false, why: 'the slash names no offence time' };
   if (issued == null || !(Number(issued) > 0)) return { ok: false, why: 'that ticket names no issue time (a protocol 42 ticket signs one)' };
-  if (!(Number(issued) <= at && Number(t.expiryMs) > at)) return { ok: false, why: 'that ticket was not live at the offence time (issued after it, or expired by then)' };
+  if (!ticketLiveAt(t, slash)) return { ok: false, why: 'that ticket was not live at the offence time (issued after it, or expired by then)' };
   const from = slashWindowFromMs(slash);
   if (from === null) return { ok: false, why: 'the slash names no confirmation time' };
   if (payoutDustSats(String(claim.payTo)) === null) return { ok: false, why: 'payTo is no standard output script (P2PKH, P2SH, P2WPKH, P2WSH, P2TR)' };
@@ -9957,28 +10870,36 @@ function slashPaidKeys(paid, claims) {
   }
   return { tickets, claimKeys, players, unknown };
 }
-function slashPayoutDue({ rule = SLASH_PAYOUT_RULE, slash, claims, escrowMsat, nowMs, paid = [], lockedMsat = () => 0n, verify }) {
+function slashPayoutDue({ rule = SLASH_PAYOUT_RULE, slash, claims, escrowMsat, nowMs, paid = [], lockedMsat = () => 0n, verify, feeSats = () => 0n, perSpend = Infinity }) {
   const from = slashWindowFromMs(slash);
-  if (from === null) return { due: [], reservesMsat: null, refused: [], proRata: false, waitUntilMs: null, rule, deferred: 'the slash names no confirmation time' };
+  if (from === null) return { due: [], reservesMsat: null, refused: [], proRata: false, restsOn: [], waitUntilMs: null, rule, deferred: 'the slash names no confirmation time' };
   const end = from + SLASH_CLAIM_WINDOW_MS, over = nowMs >= end;
   if (rule !== 'in-order') throw new Error(`no payout rule ${rule}`);
   const taken = slashPaidKeys(paid, claims);
-  if (taken.unknown.length) return { due: [], reservesMsat: null, refused: [], proRata: false, waitUntilMs: over ? null : end, rule,
+  if (taken.unknown.length) return { due: [], reservesMsat: null, refused: [], proRata: false, restsOn: [], waitUntilMs: over ? null : end, rule,
     deferred: `the keys of ${taken.unknown.length} paid ticket(s) cannot be read here (${taken.unknown[0].slice(0, 16)}...): no payout until they are` };
   const done = taken.tickets;
   const order = (a, b) => (Number(a.atMs) - Number(b.atMs)) || (String(a.ticket.id) < String(b.ticket.id) ? -1 : String(a.ticket.id) > String(b.ticket.id) ? 1 : 0);
   const byTime = (claims || []).filter((c) => c && c.ticket && !done.has(String(c.ticket.id).toLowerCase())).sort(order);
   const r = validClaims({ slash, claims: byTime, lockedMsat, verify, taken });
   const open = r.ok.map((c) => ({ ticket: c.ticket, payTo: c.payTo, player: c.player, claimKey: c.claimKey, msat: c.owed }));
-  let left = escrowMsat; const due = [];
+  let left = escrowMsat; const due = [], size = (list) => ({ payees: list.length, scriptBytes: list.reduce((n, p) => n + p.payTo.length / 2, 0) });
   if (!over) {
-    for (const p of open) { if (p.msat > left) break; due.push(p); left -= p.msat; }
-    return { due, reservesMsat: null, refused: r.refused, proRata: false, waitUntilMs: end, rule };
+    let scriptBytes = 0;
+    for (const p of open.slice(0, perSpend)) {
+      scriptBytes += p.payTo.length / 2;
+      if (p.msat + feeSats({ payees: due.length + 1, scriptBytes }) * 1000n > left) break;
+      due.push(p); left -= p.msat;
+    }
+    return { due, reservesMsat: null, refused: r.refused, proRata: false, restsOn: open.slice(0, due.length + 1).map((p) => p.ticket), waitUntilMs: end, rule };
   }
+  let fees = 0n;
+  for (let i = 0; i === 0 || i < open.length; i += perSpend) fees += feeSats(size(open.slice(i, i + perSpend))) * 1000n;
+  left = left > fees ? left - fees : 0n;
   const owed = open.reduce((a, p) => a + p.msat, 0n);
   const proRata = owed > left;
   for (const p of open) { const msat = proRata ? (p.msat * left) / owed : p.msat; if (msat > 0n) due.push({ ...p, msat }); }
-  return { due, reservesMsat: left - due.reduce((a, p) => a + p.msat, 0n), refused: r.refused, proRata, waitUntilMs: null, rule };
+  return { due, reservesMsat: left - due.reduce((a, p) => a + p.msat, 0n), refused: r.refused, proRata, restsOn: open.map((p) => p.ticket), waitUntilMs: null, rule };
 }
 
 const SLASH_PAYOUT_TAG = 'ARENA/v1/SlashPayoutList';
@@ -10234,9 +11155,9 @@ function depthRuleOf(contract, view) {
     throw new Error('that round names no confirmation depth');
 
   if (view.tipHeight < contract.censusHeight)
-    throw new Error(
+    throw Object.assign(new Error(
       `that chain ends at height ${view.tipHeight}, before this round's census `
-      + `height ${contract.censusHeight}`);
+      + `height ${contract.censusHeight}`), { beforeCensus: true });
 
   if (view.firstHeight > contract.censusHeight)
     throw new Error(
@@ -10467,7 +11388,9 @@ function chainFactsAt(blocks, censusHeight) {
 }
 
 const FACTS_LINEAGES = 3;
+const FACTS_ROLLBACK_MAX = 288;     // the most blocks a kept index is rolled back by (two days of blocks); a view leaving it deeper reads its own
 const factsKept = [];
+const chainFactsLineages = () => factsKept.length;
 function chainFactsKept(blocks, censusHeight) {
   if (!Array.isArray(blocks) || !blocks.length || !Number.isInteger(censusHeight)) return null;
   const first = blocks[0] && blocks[0].height;
@@ -10477,14 +11400,16 @@ function chainFactsKept(blocks, censusHeight) {
     if (!b || b.height !== first + i || !Array.isArray(b.transactions)) return null;
   }
   const n = Math.max(0, Math.min(blocks.length, censusHeight - first + 1));
-  let state = null;
+  let state = null, fork = null;
   for (const s of factsKept) {
     if (s.first !== first) continue;
     const upTo = Math.min(n, s.txs.length);
     let i = 0;
     while (i < upTo && s.txs[i] === blocks[i].transactions) i++;
     if (i === upTo) { state = s; break; }
+    if (i > 0 && s.txs.length - i <= FACTS_ROLLBACK_MAX && (!fork || i > fork.at)) fork = { s, at: i };
   }
+  if (!state && fork) { state = fork.s; rollFactsBack(state, fork.at); }
   if (!state) {
     state = { first, txs: [], created: new Map(), spent: new Map(), spentIn: new Map() };
     factsKept.push(state);
@@ -10497,7 +11422,7 @@ function chainFactsKept(blocks, censusHeight) {
       for (const raw of block.transactions) {
         const tx = parsedOnce(raw);
         const txid = txidHexOf(tx);
-        if (!state.created.has(txid)) state.created.set(txid, { height, outputs: tx.outputs });
+        if (!state.created.has(txid)) state.created.set(txid, { height, raw, n: tx.outputs.length });
         for (const input of tx.inputs) {
           const key = `${toHex(input.previousTxid)}:${input.previousVout}`;
           const had = state.spent.get(key);
@@ -10515,6 +11440,28 @@ function chainFactsKept(blocks, censusHeight) {
   }
   return chainFactsIndexedAt(state, first + n - 1);
 }
+function rollFactsBack(state, at) {
+  const cut = state.first + at;
+  for (let i = state.txs.length - 1; i >= at; i--) {
+    for (const raw of state.txs[i]) {
+      const tx = parsedOnce(raw);
+      const txid = txidHexOf(tx);
+      const rec = state.created.get(txid);
+      if (rec && rec.height >= cut) state.created.delete(txid);
+      for (const input of tx.inputs) {
+        const key = `${toHex(input.previousTxid)}:${input.previousVout}`;
+        const had = state.spent.get(key);
+        if (had === undefined) continue;
+        if (!Array.isArray(had)) { if (had >= cut) { state.spent.delete(key); state.spentIn.delete(key); } continue; }
+        const ins = state.spentIn.get(key);
+        while (had.length && had[had.length - 1] >= cut) { had.pop(); ins.pop(); }
+        if (!had.length) { state.spent.delete(key); state.spentIn.delete(key); }
+        else if (had.length === 1) { state.spent.set(key, had[0]); state.spentIn.set(key, ins[0]); }
+      }
+    }
+  }
+  state.txs.length = at;
+}
 function chainFactsIndexedAt(state, top) {
   const createdOf = (key) => {
     if (typeof key !== 'string') return null;
@@ -10524,8 +11471,8 @@ function chainFactsIndexedAt(state, top) {
     if (!rec || rec.height > top) return null;
     const vs = key.slice(at + 1);
     const v = Number(vs);
-    if (!Number.isInteger(v) || v < 0 || String(v) !== vs || v >= rec.outputs.length) return null;
-    return { height: rec.height, output: rec.outputs[v] };
+    if (!Number.isInteger(v) || v < 0 || String(v) !== vs || v >= rec.n) return null;
+    return { height: rec.height, get output() { return parsedTx(rec.raw).outputs[v]; } };
   };
   const spendOf = (key) => {
     const had = state.spent.get(key);
@@ -10572,11 +11519,11 @@ function chainFactsRead(blocks, censusHeight) {
 }
 
 function holdOfStart(facts, key, nodeKey) {
-  const txid = startOf(facts, key, nodeKey);
+  const txid = slashStartOf(facts, key, nodeKey);
   return txid && !facts.spentAt.has(`${txid}:0`) ? { txid, vout: 0, height: facts.spentAt.get(key) } : null;
 }
 
-function startOf(facts, key, nodeKey) {
+function slashStartOf(facts, key, nodeKey) {
   const tx = facts.spentIn.get(key);
   if (!tx || !(nodeKey instanceof Uint8Array)) return null;
   const input = tx.inputs[0], stack = tx.witnesses && tx.witnesses[0];
@@ -10594,27 +11541,48 @@ function slashMarkOf(outputs) {
   return null;
 }
 
-function barredByMarks(blocks, censusHeight) {
+function markedStartOf(tx) {
+  const mark = slashMarkOf(tx.outputs);
+  if (!mark || mark.offence !== SLASH_OFFENCE_CODE.SERVED_FOREIGN_FILE) return null;
+  const input = tx.inputs[0], stack = tx.witnesses && tx.witnesses[0];
+  if (!input || !stack) return null;
+  const items = stack.length > 2 && stack[stack.length - 1][0] === 0x50 ? stack.slice(0, -1) : stack;
+  const control = items[items.length - 1], leaf = items[items.length - 2];
+  if (!leaf || leaf.length !== 68 || (control[0] & 0xfe) !== TAPLEAF_VERSION) return null;
+  const censusKey = leaf.slice(35, 67);
+  if (toHex(slashStartLeaf(mark.key, censusKey)) !== toHex(leaf)) return null;
+  return { key: toHex(mark.key), censusKey: toHex(censusKey), bond: `${toHex(input.previousTxid)}:${input.previousVout}` };
+}
+
+function barredByMarks(blocks, censusHeight, network, bondAt) {
   const out = new Set();
   for (const block of blocks || []) {
     if (!(block.height <= censusHeight - SLASH_MARK_DEPTH + 1)) continue;
-    for (const raw of block.transactions) {
-      const tx = parsedTx(raw);
-      const mark = slashMarkOf(tx.outputs);
-      if (!mark || mark.offence !== SLASH_OFFENCE_CODE.SERVED_FOREIGN_FILE) continue;
-      const stack = tx.witnesses && tx.witnesses[0];
-      if (!stack) continue;
-      const items = stack.length > 2 && stack[stack.length - 1][0] === 0x50 ? stack.slice(0, -1) : stack;
-      const leaf = items[items.length - 2];
-      if (!leaf || leaf.length !== 68 || toHex(slashStartLeaf(mark.key, leaf.slice(35, 67))) !== toHex(leaf)) continue;
-      out.add(toHex(mark.key));
+    for (const start of bondsAndStartsIn(block.transactions, network).starts) {
+      const advert = (bondAt(start.bond) || {}).advert;
+      if (!advert || advert.bondScriptTemplateVersion !== BOND_TEMPLATE_V3) continue;
+      if (toHex(advert.nodePubkey) === start.key && toHex(advert.censusKey) === start.censusKey) out.add(start.key);
     }
   }
   return out;
 }
 
+function bondsSeen(scanned, { contract, resolve, verifyAdvert, bond }) {
+  let seen = null;
+  return (outpoint) => {
+    if (!seen) {
+      seen = new Map();
+      for (const e of [...scanned.entries, ...scanned.excluded]) if (Number.isInteger(e.height)) seen.set(`${toHex(e.txid)}:${e.vout}`, e);
+    }
+    const e = seen.get(outpoint);
+    if (!e) return null;
+    const r = resolveCensus([e], { contract: { ...contract, bondMinSats: 0n }, resolve, verifyAdvert, bond, versionAfterUpdates: true });
+    return (r.ok && r.eligible[0]) || null;
+  };
+}
+
 function bondEndOf(facts, key, nodeKey) {
-  const start = startOf(facts, key, nodeKey), at = start ? `${start}:0` : key;
+  const start = slashStartOf(facts, key, nodeKey), at = start ? `${start}:0` : key;
   const tx = facts.spentIn.get(at);
   return tx ? { txid: txidHexOf(tx), height: facts.spentAt.get(at) } : null;
 }
@@ -10637,7 +11605,7 @@ function censusReadsStep(view, network, at = 0, budgetMs = 15, now = () => Date.
       const txs = blocks[i] && blocks[i].transactions;
       if (!Array.isArray(txs)) return blocks.length;
       merkleKept(txs);
-      keptForBlock(txs, `candidates:${network}`, () => candidatesInBlock({ transactions: txs }, network));
+      bondsAndStartsIn(txs, network);
       keptForBlock(txs, `updates:${network}`, () => updatesInBlock(txs, network));
       i++;
       if (now() - t0 >= budgetMs) break;
@@ -10695,20 +11663,21 @@ function candidatesIn(blocks, censusHeight, network) {
   const found = [];
   for (const block of blocks) {
     if (block.height > censusHeight) continue;
-    for (const c of keptForBlock(block.transactions, `candidates:${network}`, () => candidatesInBlock(block, network))) found.push({ ...c });
+    for (const c of bondsAndStartsIn(block.transactions, network).bonds) found.push({ ...c });
   }
   return found;
 }
-function candidatesInBlock(block, network) {
-  const found = [];
-  for (const raw of block.transactions) {
+const bondsAndStartsIn = (transactions, network) => keptForBlock(transactions, `candidates:${network}`, () => {
+  const bonds = [], starts = [];
+  for (const raw of transactions) {
     let tx;
     try { tx = parsedOnce(raw); } catch { continue; }
-    const bond = bondCandidateOf(tx, network);
-    if (bond) found.push(bond);
+    const bond = bondCandidateOf(tx, network), start = markedStartOf(tx);
+    if (bond) bonds.push(bond);
+    if (start) starts.push(start);
   }
-  return found;
-}
+  return { bonds, starts };
+});
 
 function bondCandidateOf(tx, network) {
   let ancestor = false;
@@ -10950,22 +11919,23 @@ function resolveCensus(entries, { contract, resolve, verifyAdvert, bond, view, v
     const named = bondNamesStandingKey(read.advert, confirmed, bond && bond.standingKeys, Number(contract.censusConfirmations ?? 0));
     if (!named.ok) { excluded.push({ ...e, ...heldOut, why: named.why }); continue; }
     if (named.epoch !== undefined) { const k = toHex(read.advert.censusKey); namedKeys[k] = (namedKeys[k] || 0) + 1; }
+    const stands = { ...heldOut, ...(read.advert.bondScriptTemplateVersion === BOND_TEMPLATE_V3 ? { script: read.tx.outputs[e.vout].script } : {}) };
 
     const bondSats = output.valueSats;
 
     if (!sumsBonds(contract) && bondSats < contract.bondMinSats) {
       excluded.push({
         ...e,
-        ...heldOut,
+        ...stands,
         why: `that bond is ${bondSats} where this round's floor is ${contract.bondMinSats}`,
       });
       continue;
     }
 
     const roles = read.advert.roles || [];
-    if (!roles.length) { excluded.push({ ...e, ...heldOut, why: 'that advertisement declares no role' }); continue; }
+    if (!roles.length) { excluded.push({ ...e, ...stands, why: 'that advertisement declares no role' }); continue; }
     if (!versionAfterUpdates && read.advert.serving === false) {
-      excluded.push({ ...e, ...heldOut, notServing: true, why: 'that advertisement says serving = false: its node stepped out of the census, its bond untouched' });
+      excluded.push({ ...e, ...stands, notServing: true, why: 'that advertisement says serving = false: its node stepped out of the census, its bond untouched' });
       continue;
     }
 
@@ -10973,7 +11943,7 @@ function resolveCensus(entries, { contract, resolve, verifyAdvert, bond, view, v
     if (!versionAfterUpdates && !versions.includes(contract.protocolVersion)) {
       excluded.push({
         ...e,
-        ...heldOut,
+        ...stands,
         tooOld: true, speaks: versions,
         why: `that advertisement speaks ${versions.map(protocolVersionName).join(', ') || 'no version'} and this `
           + `round runs ${protocolVersionName(contract.protocolVersion)}`,
@@ -11025,7 +11995,7 @@ const chainCensusContract = ({ networkId, height, bondMinSats, censusConfirmatio
   bondMinSats, protocolVersion: PROTOCOL_VERSION, sumsBonds: Number.isInteger(sumFrom) && height >= sumFrom });
 const bondHexOf = (x) => (typeof x === 'string' ? x.toLowerCase() : x ? toHex(x) : '');
 const nodeKeyOf = (e) => `${bondHexOf(e.pubkey || (e.advert && e.advert.nodePubkey))}|${String((e.advert && e.advert.operatorId) || e.operatorId || '')}`;
-const ownMaturity = (advert, own) => (own ? { ...advert, bondMaturityHeight: own.bondMaturityHeight, censusKey: own.censusKey, bondScriptTemplateVersion: own.bondScriptTemplateVersion } : advert);
+const ownMaturity = (advert, own) => (own ? { ...advert, bondMaturityHeight: own.bondMaturityHeight, censusKey: own.censusKey, ownerPubkey: own.ownerPubkey, bondScriptTemplateVersion: own.bondScriptTemplateVersion } : advert);
 
 function nodeBonds(entries) {
   const groups = new Map();
@@ -11099,7 +12069,7 @@ function deriveCensus(views, { contract, candidates, resolve, verifyAdvert, bond
   try {
     scanned = scanCensus(chain, { contract, candidates });
   } catch (e) {
-    return { ok: false, why: `that census cannot be scanned: ${e.message}` };
+    return { ok: false, why: `that census cannot be scanned: ${e.message}`, ...(e.beforeCensus ? { beforeCensus: true } : {}) };
   }
 
   const resolved = resolveCensus(scanned.entries, {
@@ -11215,7 +12185,7 @@ function deriveCensus(views, { contract, candidates, resolve, verifyAdvert, bond
 
   const barredOut = [];
   if (runsPocketRule(contract.protocolVersion)) {
-    const barred = barredByMarks(chain.blocks, contract.censusHeight);
+    const barred = barredByMarks(chain.blocks, contract.censusHeight, network, bondsSeen(scanned, { contract, resolve, verifyAdvert, bond }));
     if (barred.size) {
       for (const e of eligible) if (barred.has(toHex(e.pubkey))) barredOut.push({ ...e, why: 'its node key is barred by a SERVED_FOREIGN_FILE slash mark' });
       eligible = eligible.filter((e) => !barred.has(toHex(e.pubkey)));
@@ -12088,14 +13058,18 @@ const TAG_SWITCH = Object.freeze({
 
 const EPOCH_BLOCKS = 144;
 
-let network = 'testnet4';
+let network;
 let given;   // a test's own point; undefined: the network's
 function setTagNetwork(name) {
   if (!Object.prototype.hasOwnProperty.call(TAG_SWITCH, name)) throw new Error(`no tag switch for network ${name}`);
   network = name;
 }
 function setTagSwitchForTests(sw) { const was = given; given = sw; return was; }
-const tagSwitch = () => (given !== undefined ? given : TAG_SWITCH[network]);
+function tagSwitch() {
+  if (given !== undefined) return given;
+  if (network === undefined) throw new Error("the tag switch's network is not named: call setTagNetwork('mainnet' | 'testnet4' | 'regtest') before the first tag use (kanban #5012)");
+  return TAG_SWITCH[network];
+}
 
 const reached = (at, sw) => {
   if (!sw || !at) return false;
@@ -12802,7 +13776,7 @@ function readEntryFromEvidence(item, { contract, headers, firstHeight, bond, ver
     const roles = read.advert.roles || [];
     if (!sumsBonds(contract) && (!roles.length || !(read.advert.protocolVersions || []).includes(contract.protocolVersion)))
       return { ok: false, why: 'its newest update declares no role or not this round\'s version' };
-    const advertNow = sumsBonds(contract) ? { ...read.advert, bondMaturityHeight: entry.advert.bondMaturityHeight, censusKey: entry.advert.censusKey, bondScriptTemplateVersion: entry.advert.bondScriptTemplateVersion } : read.advert;
+    const advertNow = sumsBonds(contract) ? { ...read.advert, bondMaturityHeight: entry.advert.bondMaturityHeight, censusKey: entry.advert.censusKey, ownerPubkey: entry.advert.ownerPubkey, bondScriptTemplateVersion: entry.advert.bondScriptTemplateVersion } : read.advert;
     entry = { ...entry, advert: advertNow, advertId: read.advertId, roles, hostedGames: read.advert.hostedGames,
       upd: { height: uHeight, pos: Number.isInteger(u.position) ? u.position : 0, txid: read.txid, ts: typeof read.advert.timestamp === 'bigint' ? read.advert.timestamp : null,
         advert: read.advert, advertId: read.advertId, roles, hostedGames: read.advert.hostedGames } };
@@ -12875,7 +13849,7 @@ function newestBodyDecides(entries, contract) {
     if (b && c.signed !== b.signed) { if (c.signed) best.set(k, c); continue; }
     if (!b || c.height > b.height || (c.height === b.height && (c.pos > b.pos || (c.pos === b.pos && c.tie > b.tie)))) best.set(k, c);
   }
-  const ownMaturity = (advert, own) => (own ? { ...advert, bondMaturityHeight: own.bondMaturityHeight, censusKey: own.censusKey, bondScriptTemplateVersion: own.bondScriptTemplateVersion } : advert);   // 2.0: census.js ownMaturity keeps the census key too
+  const ownMaturity = (advert, own) => (own ? { ...advert, bondMaturityHeight: own.bondMaturityHeight, censusKey: own.censusKey, ownerPubkey: own.ownerPubkey, bondScriptTemplateVersion: own.bondScriptTemplateVersion } : advert);   // 2.0: census.js ownMaturity keeps the census key and the owner key too
   const kept = [], out = [];
   for (const raw of entries) {
     let e = raw;
@@ -13970,11 +14944,37 @@ function seatVoice(answers, keyOf) {
   return first;
 }
 
+// ---- arena-protocol/src/peer-answer.js
+
+const PEER_DEPTH = 64;
+
+function readableAsText(answer) {
+  const open = [[answer, 0]];
+  while (open.length) {
+    const [v, depth] = open.pop();
+    if (!v || typeof v !== 'object') continue;
+    if (depth > PEER_DEPTH) throw new Error('an answer nested deeper than a node sends');
+    if (!Array.isArray(v)) for (const name of ['toString', 'valueOf']) if (Object.hasOwn(v, name)) Reflect.deleteProperty(v, name);
+    for (const inner of Object.values(v)) if (inner && typeof inner === 'object') open.push([inner, depth + 1]);
+  }
+  return answer;
+}
+
+const isPeerRow = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+
+function peerAnswer(answer) {
+  if (!isPeerRow(answer)) return null;
+  try { return readableAsText(answer); } catch { return null; }
+}
+
+const peerRows = (list) => (Array.isArray(list) ? list.filter(isPeerRow) : []);
+
 // ---- arena-client/src/committee.js
 
 
-const CENSUS_ANSWER_MAX = 4 * 1024 * 1024, COMMITTEE_ANSWER_MAX = 64 * 1024, SEATING_ANSWER_MAX = 256 * 1024;
-const jsonUpTo = async (r, max, onPart = null) => (r.body === undefined && typeof r.arrayBuffer !== 'function' && typeof r.json === 'function' ? r.json() : JSON.parse(new TextDecoder().decode(await bytesUpTo(r, max, onPart))));
+const CENSUS_ANSWER_MAX = 4 * 1024 * 1024, COMMITTEE_ANSWER_MAX = 64 * 1024;
+const SEATING_ANSWER_MAX = 256 * 1024;
+const jsonUpTo = async (r, max, onPart = null) => readableAsText(await (r.body === undefined && typeof r.arrayBuffer !== 'function' && typeof r.json === 'function' ? r.json() : JSON.parse(new TextDecoder().decode(await bytesUpTo(r, max, onPart)))));
 const textUpTo = async (r, max) => (r.body === undefined && typeof r.arrayBuffer !== 'function' && typeof r.text === 'function' ? r.text() : new TextDecoder().decode(await bytesUpTo(r, max)));
 
 const BOND_TERMS = Object.freeze({
@@ -14069,20 +15069,26 @@ async function earlyReseatOf({ anchorHex, contract, nodes, fetcher = fetch, veri
   if (!byDigest.size) return null;
   const candidates = [...byDigest.values()].flatMap(({ copies, sigs }) => [...copies.values()].map((r) => ({ r, sigs })));
   const slots = slotsForRole(contract, 'settlement');
-  let cur = base.map((k) => toHex(k)).sort(), scope = 0, taken = null;
-  for (let link = 0; link < RESEATS_KEPT; link++) {
-    let next = null;
-    for (const { r, sigs } of candidates) {
-      if (r.scope !== scope) continue;
-      let seatingOf = cur;
+  const ranksBefore = (a, b) => (a.scope !== b.scope ? a.scope < b.scope : String(a.base) < String(b.base));
+  const inOrder = candidates.filter(({ r }) => Number.isInteger(r.H) && Number.isInteger(r.scope))
+    .sort((a, b) => a.r.H - b.r.H || (ranksBefore(a.r, b.r) ? -1 : ranksBefore(b.r, a.r) ? 1 : 0));
+  const base0 = base.map((k) => toHex(k)).sort();
+  const reach = new Map();   // H of a reseat that stands -> its settlement seating (sorted hex)
+  let taken = null;
+  for (const { r, sigs } of inOrder) {
+    if (reach.has(r.H)) continue;
+    let seatingOf;
+    if (r.scope === 0) {
+      seatingOf = base0;
       const wordsNodes = Array.isArray(r.words) && r.words[0] && Array.isArray(r.words[0].nodes) ? r.words[0].nodes : null;
-      if (scope === 0 && wordsNodes && wordsNodes.join() !== cur.join()
+      if (wordsNodes && wordsNodes.join() !== base0.join()
         && wordsSeatingProved(r.words, { anchor: anchorHex, seriesId: contract.seriesId, roundIndex: contract.roundIndex, nodesHex: wordsNodes, drawn, slots, verify })) seatingOf = wordsNodes;
-      const v = reseatChecks(r, { anchor: anchorHex, scope, nodes: seatingOf, sigs, verify, slots });
-      if (v.ok && (!next || r.H < next.H)) next = r;
-    }
-    if (!next) break;
-    taken = next; cur = [...next.seated.settlement].sort(); scope = next.H;
+    } else if (reach.has(r.scope)) seatingOf = reach.get(r.scope);
+    else continue;
+    const v = reseatChecks(r, { anchor: anchorHex, scope: r.scope, nodes: seatingOf, sigs, verify, slots });
+    if (!v.ok) continue;
+    reach.set(r.H, [...r.seated.settlement].sort());
+    taken = r;
   }
   return taken;
 }
@@ -14208,7 +15214,7 @@ async function readEvidence(roundIdHex, contract, nodes, { fetcher, skip, provid
       const tooOld = (Array.isArray(j.tooOld) ? j.tooOld : []).slice(0, 64).filter((x) => x && /^[0-9a-f]{64}$/.test(String(x.node))
         && (x.speaks === undefined || (Array.isArray(x.speaks) && x.speaks.length <= 64 && x.speaks.every((v) => Number.isSafeInteger(v) && v >= 0 && v < 65536))))
         .map((x) => ({ node: String(x.node), speaks: Array.isArray(x.speaks) ? x.speaks.slice() : [] }));
-      roots.add(root); got.push({ from: u, entries: j.entries, tooOld });
+      roots.add(root); got.push({ from: u, entries: peerRows(j.entries), tooOld });
     } catch (e) { refused.push(`${u}: ${e.message}`); }
   };
   let queue = []; const seen = new Set(roots);
@@ -14532,7 +15538,7 @@ async function clientCommittee(roundIdHex, contract, nodes, { curve, fetcher = f
           if (!found || index > found.index || (index === found.index && seatingReplaces(v.seating.seated, found.seated, got.drawn[role])))
             found = { seated: v.seating.seated, from: u, index };
           { const hk = `${index}|${v.seating.seated.map((k) => toHex(k)).join(',')}`;
-            const e = handed.get(hk) || handed.set(hk, { seated: v.seating.seated, from: u, index, n: 0 }).get(hk); e.n++; }
+            const e = handed.get(hk) || handed.set(hk, { seated: v.seating.seated, cert: v.seating, copies: new Set(), from: u, index, n: 0 }).get(hk); e.n++; e.copies.add(v.seating); }
           continue;
         }
         if (/names another round/.test(String(v.why))) other.push(`${u}: ${v.why}`); else refused.push(`${u}: ${v.why}`);
@@ -14542,7 +15548,9 @@ async function clientCommittee(roundIdHex, contract, nodes, { curve, fetcher = f
       const drawnKeys = (got.drawn[role] || []).map((k) => toHex(k));
       const drawnRank = new Map(drawnKeys.map((k, i) => [k, i]));
       const all = [...handed.entries()].map(([hk, e]) => ({ hk, e, hex: e.seated.map((k) => toHex(k)) }));
-      const superseded = all.filter((x) => all.some((y) => y.e.index === x.e.index && seatingBefore(drawnRank, x.hex, y.hex) && y.e.n >= x.e.n));
+      const standing = (index) => seatingStanding(drawnRank, all.filter((x) => x.e.index === index).flatMap((x) => [...x.e.copies]));
+      const later = (y, x) => (x.e.cert.seen ? y.e.copies.has(standing(x.e.index)) : seatingLater(drawnRank, y.e.cert, x.e.cert));
+      const superseded = all.filter((x) => all.some((y) => y !== x && y.e.index === x.e.index && later(y, x) && y.e.n >= x.e.n));
       for (const x of superseded) {
         (supersededOf[role] || (supersededOf[role] = new Set())).add([...x.hex].sort().join(','));
         handed.delete(x.hk);
@@ -15296,7 +16304,7 @@ const signerNodeRefusal = (signerNode) => (Number.isInteger(signerNode) && signe
 const aes = async (raw, use) =>
   subtle().importKey('raw', raw, { name: 'AES-GCM' }, false, [use]);
 
-async function sealShare({ value, signerNode, signerNodePubkey, ephemeralSecret, curve }) {
+async function sealShare({ value, signerNode, signerNodePubkey, ephemeralSecret, curve, context = null }) {
   if (typeof value !== 'bigint' || value < 0n || value >= FIELD)
     throw new Error('that share is not a scalar of the group');
   if (!(signerNodePubkey instanceof Uint8Array) || signerNodePubkey.length !== 32)
@@ -15305,12 +16313,12 @@ async function sealShare({ value, signerNode, signerNodePubkey, ephemeralSecret,
   if (refused) throw new Error(refused);
   const shared = curve.ecdhShared(ephemeralSecret, signerNodePubkey);
   const { key, nonce } = keyAndNonce(shared, signerNode);
-  const sealed = await subtle().encrypt({ name: 'AES-GCM', iv: nonce },
+  const sealed = await subtle().encrypt({ name: 'AES-GCM', iv: nonce, ...(context ? { additionalData: context } : {}) },
     await aes(key, 'encrypt'), scalarTo32(value));
   return new Uint8Array(sealed);
 }
 
-async function openShare({ sealed, signerNode, secret, ephemeralPubkey, curve }) {
+async function openShare({ sealed, signerNode, secret, ephemeralPubkey, curve, context = null }) {
   if (!(sealed instanceof Uint8Array) || sealed.length !== VSS_SEALED_BYTES)
     return { ok: false, why: `a sealed share is ${VSS_SEALED_BYTES} bytes and that is ${sealed ? sealed.length : 'nothing'}` };
   const refused = signerNodeRefusal(signerNode);
@@ -15322,7 +16330,7 @@ async function openShare({ sealed, signerNode, secret, ephemeralPubkey, curve })
   const { key, nonce } = keyAndNonce(shared, signerNode);
   let plain;
   try {
-    plain = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv: nonce },
+    plain = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv: nonce, ...(context ? { additionalData: context } : {}) },
       await aes(key, 'decrypt'), sealed));
   } catch {
     return { ok: false, why: `signer node ${signerNode}'s share does not open under this key: it was sealed to somebody else` };
@@ -15379,6 +16387,13 @@ function decodeHandout(bytes) {
 
 const handoutId = (h) => taggedHash(TAG.vssHandout, encodeHandout(h));
 
+function handoutContext(h) {
+  const w = new Writer();
+  w.bytes32(h.roundId); w.bytes32(h.playerPubkey); w.bytes32(h.ephemeralPubkey); w.u16(h.needed);
+  w.vec(h.commitments, (c, ww) => ww.bytes(c, COMMITMENT_BYTES));
+  return taggedHash(TAG.vssHandoutContext, w.finish());
+}
+
 const NO_SHARES = new Uint8Array(32);
 
 function acceptHandout(handout) {
@@ -15418,7 +16433,7 @@ function acceptHandout(handout) {
   return { ok: true, why: `${handout.shares.length} sealed shares, threshold ${handout.needed}` };
 }
 
-async function openMyShare(handout, { pubkey, secret, curve } = {}) {
+async function openMyShare(handout, { pubkey, secret, curve, bound = false } = {}) {
   if (!handout || !Array.isArray(handout.shares))
     return { ok: false, why: 'that handout carries no shares list, so it has no share for this node' };
   if (!(pubkey instanceof Uint8Array) || pubkey.length !== 32)
@@ -15429,7 +16444,7 @@ async function openMyShare(handout, { pubkey, secret, curve } = {}) {
 
   const opened = await openShare({
     sealed: mine.sealed, signerNode: mine.signerNode, secret,
-    ephemeralPubkey: handout.ephemeralPubkey, curve,
+    ephemeralPubkey: handout.ephemeralPubkey, curve, ...(bound ? { context: handoutContext(handout) } : {}),
   });
   if (!opened.ok) return opened;
 
@@ -15439,7 +16454,7 @@ async function openMyShare(handout, { pubkey, secret, curve } = {}) {
 }
 
 async function dealHandout({ preimage, signerNodes, roundId, playerPubkey,
-  ephemeralSecret, ephemeralPubkey, coefficients, needed, curve }) {
+  ephemeralSecret, ephemeralPubkey, coefficients, needed, curve, bound = false }) {
   if (!Array.isArray(signerNodes) || !signerNodes.length)
     return { ok: false, why: 'a handout is dealt to a committee, and that is an empty one' };
   const ephemeralFromSecret = curve.pointX(ephemeralSecret);
@@ -15449,6 +16464,7 @@ async function dealHandout({ preimage, signerNodes, roundId, playerPubkey,
   const split = splitSecret(preimage, {
     signerNodes: signerNodes.length, needed: needed || undefined, coefficients, curve,
   });
+  const context = bound ? handoutContext({ roundId, playerPubkey, ephemeralPubkey, needed: split.commitments.length, commitments: split.commitments }) : null;
   const shares = [];
   for (const share of split.shares) {
     const signerNodePubkey = signerNodes[share.signerNode - 1];
@@ -15456,7 +16472,7 @@ async function dealHandout({ preimage, signerNodes, roundId, playerPubkey,
       signerNode: share.signerNode,
       signerNodePubkey,
       sealed: await sealShare({
-        value: share.value, signerNode: share.signerNode, signerNodePubkey, ephemeralSecret, curve,
+        value: share.value, signerNode: share.signerNode, signerNodePubkey, ephemeralSecret, curve, context,
       }),
     });
   }
@@ -15755,688 +16771,6 @@ function servedNodesOfFacts({ rounds, fromMs, toMs }) {
   }
   const nodes = [...served.entries()].map(([key, s]) => ({ key, rounds: s.size })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return { fromMs: from, toMs: to, nodes, rounds: counted, root: toHex(servedNodesRoot({ fromMs: from, toMs: to, nodes })), refused };
-}
-
-// ---- arena-protocol/src/contribution.js
-
-
-const CONTRIB_KEY_BYTES = 33, CONTRIB_BPS_TOTAL = 10000, CONTRIB_DAY_BLOCKS = 144;
-const isContribRecipientKey = (b) => b instanceof Uint8Array && b.length === CONTRIB_KEY_BYTES && (b[0] === 0x02 || b[0] === 0x03);
-
-const MILESTONES = Object.freeze(['first-paid', 'retention', 'gross-share', 'new-share']);
-const RETENTION_BLOCKS = 4032;
-const T1_IDENTITIES = 1000, T2_RETAINED = 300, T3_GROSS_BPS = 2000, T4_NEW_BPS = 3000, T4_WINDOWS = 6, T4_WINDOW_BLOCKS = 4320;
-const SPEC_SCALE = Object.freeze({ t1Identities: T1_IDENTITIES, t2Retained: T2_RETAINED, retentionBlocks: RETENTION_BLOCKS, t3GrossBps: T3_GROSS_BPS,
-  t3WindowBlocks: null, t4NewBps: T4_NEW_BPS, t4Windows: T4_WINDOWS, t4WindowBlocks: T4_WINDOW_BLOCKS, lagBlocks: 288 });
-const TEST_SCALE = Object.freeze({ t1Identities: 3, t2Retained: 2, retentionBlocks: 6, t3GrossBps: 2000, t3WindowBlocks: 12,
-  t4NewBps: 3000, t4Windows: 3, t4WindowBlocks: 6, lagBlocks: 6 });
-const CONTRIBUTION_SCALE = Object.freeze({ mainnet: SPEC_SCALE, testnet4: SPEC_SCALE, regtest: TEST_SCALE, devnet: TEST_SCALE });
-const contributionScaleOf = (network) => CONTRIBUTION_SCALE[network] || SPEC_SCALE;
-const REFERENCE_AGREEMENT = Object.freeze({
-  base: Object.freeze({ targetBps: 250, cliffBlocks: 26280, days: 730 }),
-  tranche: Object.freeze({ bps: 250, windowBlocks: 12960, expiresAfter: 157680 }),
-  attributionFloorBps: 3000, tailBlocks: 52560,
-});
-
-const CONTRIB_SITE_KEY_BYTES = 33;
-const isContribSiteKey = (b) => b instanceof Uint8Array && b.length === CONTRIB_SITE_KEY_BYTES && (b[0] === 2 || b[0] === 3);
-const contribHexOf = (k) => (typeof k === 'string' ? k.toLowerCase() : toHex(k));
-const isContribU32 = (n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
-
-function agreementStands(a) {
-  if (!a || !isContribRecipientKey(a.recipientPk)) return { ok: false, why: 'an agreement names the contributor\'s recipient key (33 bytes)' };
-  if (!Array.isArray(a.siteKeys) || !a.siteKeys.length || a.siteKeys.length > 256 || !a.siteKeys.every(isContribSiteKey))
-    return { ok: false, why: 'an agreement names 1 to 256 site keys, 33-byte compressed keys each' };
-  if (new Set(a.siteKeys.map(toHex)).size !== a.siteKeys.length) return { ok: false, why: 'a site key is named twice' };
-  if (!isContribU32(a.startHeight)) return { ok: false, why: 'start_height is a block height' };
-  const b = a.base || {};
-  if (!Number.isInteger(b.targetBps) || b.targetBps < 0 || !isContribU32(b.cliffBlocks) || !Number.isInteger(b.days) || b.days < 1 || b.days > 0xffff)
-    return { ok: false, why: 'the base is { target_bps, cliff_blocks, days >= 1 }' };
-  if (!Array.isArray(a.tranches) || a.tranches.length !== MILESTONES.length) return { ok: false, why: `an agreement has ${MILESTONES.length} tranches, one per milestone` };
-  for (const [i, t] of a.tranches.entries()) {
-    if (t.milestone !== MILESTONES[i]) return { ok: false, why: `tranche ${i + 1} is the ${MILESTONES[i]} milestone` };
-    if (!Number.isInteger(t.bps) || t.bps < 0 || !isContribU32(t.windowBlocks) || t.windowBlocks < 1 || !isContribU32(t.expiresHeight) || t.expiresHeight <= a.startHeight)
-      return { ok: false, why: `tranche ${i + 1} is { bps, window_blocks >= 1, expires_height after start_height }` };
-  }
-  const total = b.targetBps + a.tranches.reduce((s, t) => s + t.bps, 0);
-  if (total > CONTRIB_BPS_TOTAL) return { ok: false, why: `the agreement's base and tranches come to ${total} basis points, more than the whole set` };
-  if (!Number.isInteger(a.attributionFloorBps) || a.attributionFloorBps < 0 || a.attributionFloorBps > CONTRIB_BPS_TOTAL) return { ok: false, why: 'the attribution floor is 0 to 10000 basis points' };
-  if (!isContribU32(a.tailBlocks)) return { ok: false, why: 'tail_blocks is a block count' };
-  return { ok: true, targetBps: total };
-}
-
-function encodeContributionAgreement(a) {
-  const s = agreementStands(a);
-  if (!s.ok) throw new Error(s.why);
-  const w = new Writer();
-  w.u8(TYPE_CONTRIBUTION_AGREEMENT);
-  w.u16(PROTOCOL_VERSION);
-  w.bytes(a.recipientPk, CONTRIB_KEY_BYTES);
-  w.vec([...a.siteKeys].sort((x, y) => (toHex(x) < toHex(y) ? -1 : 1)), (k) => w.bytes(k, CONTRIB_SITE_KEY_BYTES));
-  w.u32(a.startHeight);
-  w.u16(a.base.targetBps); w.u32(a.base.cliffBlocks); w.u16(a.base.days);
-  for (const t of a.tranches) { w.u16(t.bps); w.u8(MILESTONES.indexOf(t.milestone)); w.u32(t.windowBlocks); w.u32(t.expiresHeight); }
-  w.u16(a.attributionFloorBps);
-  w.u32(a.tailBlocks);
-  return w.finish();
-}
-
-function decodeContributionAgreement(bytes) {
-  const r = new Reader(bytes);
-  if (r.u8() !== TYPE_CONTRIBUTION_AGREEMENT) throw new Error('not a contribution agreement');
-  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
-  const recipientPk = r.bytes(CONTRIB_KEY_BYTES);
-  const siteKeys = r.vec(() => r.bytes(CONTRIB_SITE_KEY_BYTES));
-  const startHeight = r.u32();
-  const base = { targetBps: r.u16(), cliffBlocks: r.u32(), days: r.u16() };
-  const tranches = MILESTONES.map(() => {
-    const bps = r.u16(), m = r.u8();
-    if (m >= MILESTONES.length) throw new Error('an unknown milestone');
-    return { bps, milestone: MILESTONES[m], windowBlocks: r.u32(), expiresHeight: r.u32() };
-  });
-  const attributionFloorBps = r.u16();
-  const tailBlocks = r.u32();
-  if (r.at !== bytes.length) throw new Error('trailing bytes after the contribution agreement');
-  const a = { recipientPk, siteKeys, startHeight, base, tranches, attributionFloorBps, tailBlocks };
-  const s = agreementStands(a);
-  if (!s.ok) throw new Error(s.why);
-  return a;
-}
-
-const contributionAgreementId = (a) => taggedHash(TAG.contributionAgreement, encodeContributionAgreement(a));
-
-function encodeContributionLeave(l) {
-  if (!(l.agreementId instanceof Uint8Array) || l.agreementId.length !== 32 || !isContribU32(l.atHeight)) throw new Error('a leave names an agreement and a height');
-  const w = new Writer();
-  w.u8(TYPE_CONTRIBUTION_LEAVE); w.u16(PROTOCOL_VERSION); w.bytes32(l.agreementId); w.u32(l.atHeight);
-  return w.finish();
-}
-function decodeContributionLeave(bytes) {
-  const r = new Reader(bytes);
-  if (r.u8() !== TYPE_CONTRIBUTION_LEAVE) throw new Error('not a contribution leave');
-  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
-  const out = { agreementId: r.bytes32(), atHeight: r.u32() };
-  if (r.at !== bytes.length) throw new Error('trailing bytes after the contribution leave');
-  return out;
-}
-const contributionLeaveDigest = (l) => taggedHash(TAG.contributionLeave, encodeContributionLeave(l));
-
-function encodeContributionTermination(t) {
-  if (!(t.agreementId instanceof Uint8Array) || t.agreementId.length !== 32 || !isContribU32(t.atHeight)) throw new Error('a termination names an agreement and a height');
-  if (typeof t.cause !== 'string' || !t.cause.trim() || t.cause.length > 500) throw new Error('a termination states its cause, at most 500 characters');
-  const w = new Writer();
-  w.u8(TYPE_CONTRIBUTION_TERMINATION); w.u16(PROTOCOL_VERSION); w.bytes32(t.agreementId); w.u32(t.atHeight); w.str(t.cause);
-  return w.finish();
-}
-function decodeContributionTermination(bytes) {
-  const r = new Reader(bytes);
-  if (r.u8() !== TYPE_CONTRIBUTION_TERMINATION) throw new Error('not a contribution termination');
-  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
-  const out = { agreementId: r.bytes32(), atHeight: r.u32(), cause: r.str() };
-  if (r.at !== bytes.length) throw new Error('trailing bytes after the contribution termination');
-  return out;
-}
-const contributionTerminationDigest = (t) => taggedHash(TAG.contributionTermination, encodeContributionTermination(t));
-
-function contributionFacts(facts, siteKeys) {
-  const mine = new Set((siteKeys || []).map(contribHexOf));
-  const rows = [...(facts || [])].map((f) => ({ height: Number(f.height), identity: contribHexOf(f.identity), mineEntry: !!f.frontendPk && mine.has(contribHexOf(f.frontendPk)), grossMsat: BigInt(f.grossMsat || 0) }))
-    .sort((a, b) => (a.height - b.height) || (a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0));
-  const first = new Map();   // identity -> { height, mine }
-  const later = new Map();   // identity -> heights after the first, ascending
-  for (const r of rows) {
-    if (!first.has(r.identity)) { first.set(r.identity, { height: r.height, mine: r.mineEntry }); continue; }
-    if (!later.has(r.identity)) later.set(r.identity, []);
-    later.get(r.identity).push(r.height);
-  }
-  const news = [...first.values()].sort((a, b) => a.height - b.height);
-  return { rows, first, later, news };
-}
-
-const contribCountIn = (sorted, lo, hi) => {   // how many of `sorted` (ascending numbers) lie in [lo, hi]
-  const lower = (x) => { let a = 0, b = sorted.length; while (a < b) { const m = (a + b) >> 1; if (sorted[m] < x) a = m + 1; else b = m; } return a; };
-  return Math.max(0, lower(hi + 1) - lower(lo));
-};
-
-function contribFloorHolds(F, a, h, windowBlocks) {
-  const lo = Math.max(a.startHeight, h - windowBlocks + 1);
-  const all = contribCountIn(F.newHeights, lo, h), his = contribCountIn(F.myNewHeights, lo, h);
-  return all > 0 && his * CONTRIB_BPS_TOTAL >= all * a.attributionFloorBps;
-}
-
-function contribMilestoneHeight(F, a, t, network, main = network === 'mainnet') {
-  const S = contributionScaleOf(network);
-  const myFirsts = F.myNewHeights;   // first paid entries carrying his keys, since start, ascending
-  if (t.milestone === 'first-paid') return myFirsts.length >= S.t1Identities ? myFirsts[S.t1Identities - 1] : null;
-  if (t.milestone === 'retention') {
-    const back = [];
-    for (const [id, f] of F.first) {
-      if (!f.mine || f.height < a.startHeight) continue;
-      const again = (F.later.get(id) || []).find((h) => h >= f.height + S.retentionBlocks);
-      if (again !== undefined) back.push(again);
-    }
-    back.sort((x, y) => x - y);
-    return back.length >= S.t2Retained ? back[S.t2Retained - 1] : null;
-  }
-  if (t.milestone === 'gross-share') {
-    if (!main) return null;
-    const W = S.t3WindowBlocks || t.windowBlocks, sums = new Map();
-    for (const r of F.rows) {
-      if (r.height < a.startHeight) continue;
-      const k = Math.floor((r.height - a.startHeight) / W);
-      const s = sums.get(k) || { all: 0n, his: 0n };
-      s.all += r.grossMsat; if (r.mineEntry) s.his += r.grossMsat;
-      sums.set(k, s);
-    }
-    for (const k of [...sums.keys()].sort((x, y) => x - y)) {
-      const s = sums.get(k);
-      if (s.all > 0n && s.his * BigInt(CONTRIB_BPS_TOTAL) >= s.all * BigInt(S.t3GrossBps)) return a.startHeight + (k + 1) * W - 1;
-    }
-    return null;
-  }
-  if (t.milestone === 'new-share') {
-    const W = S.t4WindowBlocks, per = new Map();
-    for (const n of F.news) {
-      if (n.height < a.startHeight) continue;
-      const k = Math.floor((n.height - a.startHeight) / W);
-      const s = per.get(k) || { all: 0, his: 0 };
-      s.all += 1; if (n.mine) s.his += 1;
-      per.set(k, s);
-    }
-    const last = per.size ? Math.max(...per.keys()) : -1;
-    let run = 0;
-    for (let k = 0; k <= last; k++) {
-      const s = per.get(k);
-      run = s && s.his * CONTRIB_BPS_TOTAL >= s.all * S.t4NewBps ? run + 1 : 0;
-      if (run >= S.t4Windows) return a.startHeight + (k + 1) * W - 1;
-    }
-    return null;
-  }
-  return null;
-}
-
-function contribTrancheVestsAt(F, a, t, { network, until, main }) {
-  const m = contribMilestoneHeight(F, a, t, network, main);
-  if (m === null) return null;
-  const end = Math.min(t.expiresHeight, until);
-  if (m > end) return null;
-  const candidates = new Set([m]);
-  for (const h of F.newHeights) { if (h > m && h <= end) candidates.add(h); if (h + t.windowBlocks > m && h + t.windowBlocks <= end) candidates.add(h + t.windowBlocks); }
-  for (const h of [...candidates].sort((x, y) => x - y)) if (contribFloorHolds(F, a, h, t.windowBlocks)) return h;
-  return null;
-}
-
-function baseVestedBps(a, height) {
-  const { targetBps, cliffBlocks, days } = a.base;
-  if (height < a.startHeight + cliffBlocks) return 0;
-  const elapsed = Math.min(days, Math.floor((height - a.startHeight) / CONTRIB_DAY_BLOCKS));
-  return Math.trunc((targetBps * elapsed) / days);
-}
-
-function contributionShare(a, { facts = [], height, network, main = network === 'mainnet', leftAt = null, terminatedAt = null } = {}) {
-  const h = Number(height);
-  const stops = [leftAt, terminatedAt].filter((x) => x !== null && x !== undefined).map(Number);
-  const until = stops.length ? Math.min(...stops) : Infinity;
-  const base = contributionFacts(facts, a.siteKeys);
-  const F = { ...base,
-    newHeights: base.news.filter((n) => n.height >= a.startHeight).map((n) => n.height),
-    myNewHeights: base.news.filter((n) => n.mine && n.height >= a.startHeight).map((n) => n.height) };
-  const at = Math.min(h, until);
-  const tranches = a.tranches.map((t) => {
-    const metAt = contribMilestoneHeight(F, a, t, network, main);
-    const vestedAt = contribTrancheVestsAt(F, a, t, { network, until, main });
-    return { milestone: t.milestone, bps: t.bps, metAt, vestedAt, vested: vestedAt !== null && vestedAt <= at };
-  });
-  const baseBps = baseVestedBps(a, at);
-  const vestedBps = baseBps + tranches.reduce((s, t) => s + (t.vested ? t.bps : 0), 0);
-  let shareBps = vestedBps, state = 'active';
-  if (terminatedAt !== null && terminatedAt !== undefined && h >= Number(terminatedAt)) { shareBps = 0; state = 'terminated'; }
-  else if (leftAt !== null && leftAt !== undefined && h >= Number(leftAt)) {
-    state = h < Number(leftAt) + a.tailBlocks ? 'tail' : 'ended';
-    if (state === 'ended') shareBps = 0;
-  }
-  return { shareBps, vestedBps, baseBps, tranches, state };
-}
-
-function contributionShares(recipients, shareOf) {
-  if (!Array.isArray(recipients) || !recipients.some((r) => r && r.contribution)) return recipients;
-  const theirs = recipients.map((r) => (r.contribution ? Math.max(0, Math.min(CONTRIB_BPS_TOTAL, Number(shareOf(r)) || 0)) : null));
-  const taken = theirs.reduce((t, x) => t + (x === null ? 0 : x), 0);
-  const othersBase = recipients.reduce((t, r) => t + (r.contribution ? 0 : r.shareBps), 0);
-  const rest = Math.max(0, CONTRIB_BPS_TOTAL - taken);
-  const out = recipients.map((r, i) => ({ recipientPk: r.recipientPk, label: r.label,
-    shareBps: r.contribution ? theirs[i] : (othersBase > 0 ? Math.floor((r.shareBps * rest) / othersBase) : 0) }));
-  const short = CONTRIB_BPS_TOTAL - out.reduce((t, x) => t + x.shareBps, 0);
-  const first = recipients.findIndex((r) => !r.contribution);
-  if (short && first >= 0) out[first].shareBps += short;
-  return out;
-}
-
-function factsFromSeasonRounds(rounds, heightOf) {
-  const out = [];
-  for (const r of rounds || []) {
-    if (!r || r.void) continue;
-    const h = heightOf(String(r.roundId).toLowerCase());
-    if (!Number.isInteger(h)) continue;
-    for (const e of r.entries || []) {
-      if (!e || e.bot === true || !(BigInt(e.stakeMsat || 0n) > 0n)) continue;
-      if (!e.roundKey || String(e.player).toLowerCase() === String(e.roundKey).toLowerCase()) continue;
-      out.push({ height: h, identity: String(e.player).toLowerCase(), frontendPk: e.frontendPk || null, grossMsat: BigInt(e.stakeMsat) });
-    }
-  }
-  return out;
-}
-
-function setSharesAt(recipients, height, shareOf = () => 0) {
-  if (!Array.isArray(recipients) || !recipients.some((r) => r && (r.vesting || r.contribution))) return recipients;
-  const h = Number(height) || 0;
-  const now = recipients.map((r) => {
-    if (r.contribution) return Math.max(0, Math.min(CONTRIB_BPS_TOTAL, Number(shareOf(r)) || 0));
-    if (!r.vesting) return null;
-    const { targetBps, startHeight, days } = r.vesting;
-    const elapsed = h < startHeight ? 0 : Math.min(days, Math.floor((h - startHeight) / CONTRIB_DAY_BLOCKS));
-    return r.shareBps + Math.trunc(((targetBps - r.shareBps) * elapsed) / days);
-  });
-  const fixed = now.reduce((t, x) => t + (x === null ? 0 : x), 0);
-  const othersBase = recipients.reduce((t, r, i) => t + (now[i] === null ? r.shareBps : 0), 0);
-  const rest = Math.max(0, CONTRIB_BPS_TOTAL - fixed);
-  const out = recipients.map((r, i) => ({ recipientPk: r.recipientPk, label: r.label,
-    shareBps: now[i] !== null ? now[i] : (othersBase > 0 ? Math.floor((r.shareBps * rest) / othersBase) : 0) }));
-  const short = CONTRIB_BPS_TOTAL - out.reduce((t, x) => t + x.shareBps, 0);
-  const first = now.findIndex((x) => x === null);
-  if (short > 0 && first >= 0) out[first].shareBps += short;
-  return out;
-}
-
-function contributionProgress(a, { facts = [], height, network } = {}) {
-  const S = contributionScaleOf(network), h = Number(height);
-  const F = contributionFacts((facts || []).filter((f) => Number(f.height) <= h), a.siteKeys);
-  const mineFirsts = [...F.first.entries()].filter(([, f]) => f.mine && f.height >= a.startHeight);
-  const retained = mineFirsts.filter(([id, f]) => (F.later.get(id) || []).some((x) => x >= f.height + S.retentionBlocks)).length;
-  const W = a.tranches[0] ? a.tranches[0].windowBlocks : 12960;
-  const news = F.news.filter((n) => n.height >= Math.max(a.startHeight, h - W + 1));
-  const attributionBps = news.length ? Math.floor((news.filter((n) => n.mine).length * CONTRIB_BPS_TOTAL) / news.length) : 0;
-  const firstOf = new Map(), grossOf = new Map();
-  for (const r of [...(facts || [])].filter((f) => Number(f.height) <= h).sort((x, y) => Number(x.height) - Number(y.height))) {
-    const id = contribHexOf(r.identity), fk = r.frontendPk ? contribHexOf(r.frontendPk) : null;
-    if (!firstOf.has(id)) firstOf.set(id, fk);
-    if (fk) grossOf.set(fk, (grossOf.get(fk) || 0n) + BigInt(r.grossMsat || 0));
-  }
-  const firstsOf = new Map();
-  for (const fk of firstOf.values()) if (fk) firstsOf.set(fk, (firstsOf.get(fk) || 0) + 1);
-  const sites = a.siteKeys.map((k) => {
-    const kh = contribHexOf(k);
-    return { siteKey: kh, identities: firstsOf.get(kh) || 0, grossMsat: String(grossOf.get(kh) || 0n) };
-  });
-  return { scale: S, t1: { have: mineFirsts.length, need: S.t1Identities }, t2: { have: retained, need: S.t2Retained, afterBlocks: S.retentionBlocks },
-    attribution: { bps: attributionBps, floorBps: a.attributionFloorBps, windowBlocks: W }, sites };
-}
-
-// ---- arena-protocol/src/donation.js
-
-
-const DONATION_BPS_TOTAL = 10000;
-
-const upper = (c) => c >= 65 && c <= 90;
-const lower = (c) => c >= 97 && c <= 122;
-
-function canonicalLnurl(lnurl) {
-  let out = '';
-  for (let i = 0; i < lnurl.length; i++) {
-    const c = lnurl.charCodeAt(i);
-    out += upper(c) ? String.fromCharCode(c + 32) : lnurl[i];
-  }
-  return out;
-}
-
-function isMixedCase(lnurl) {
-  let hasUpper = false;
-  let hasLower = false;
-  for (let i = 0; i < lnurl.length; i++) {
-    const c = lnurl.charCodeAt(i);
-    if (upper(c)) hasUpper = true;
-    else if (lower(c)) hasLower = true;
-  }
-  return hasUpper && hasLower;
-}
-
-const RECIPIENT_KEY_BYTES = 33;
-const RECIPIENT_LABEL_MAX = 48;
-const isRecipientKey = (b) => b instanceof Uint8Array && b.length === RECIPIENT_KEY_BYTES && isCompressedPoint(b);
-const paysKeys = (recipients) => Array.isArray(recipients) && recipients.length > 0
-  && recipients.some((r) => r && r.recipientPk !== undefined);
-
-const isTwoSets = (r) => !!r && !Array.isArray(r) && Array.isArray(r.network) && Array.isArray(r.game);
-
-const donationSetPaysKeys = (recipients) => (isTwoSets(recipients)
-  ? paysKeys(recipients.network) && paysKeys(recipients.game) : paysKeys(recipients));
-
-function donationSetStands(recipients) {
-  if (!Array.isArray(recipients) || !recipients.length)
-    return { ok: false, why: 'a donation goes to a set, and this names nobody' };
-  if (donationSetPaysKeys(recipients)) return keySetStands(recipients);
-
-  let sum = 0;
-  const seen = new Set();
-  for (const [at, r] of recipients.entries()) {
-    if (!r || typeof r.lnurl !== 'string' || !r.lnurl.length)
-      return { ok: false, why: `recipient ${at} has no address to be paid at` };
-    if (!Number.isInteger(r.shareBps) || r.shareBps < 0)
-      return { ok: false, why: `recipient ${at} has no whole share in basis points` };
-
-    if (isMixedCase(r.lnurl))
-      return {
-        ok: false,
-        why: `recipient ${at} is mixed case, which bech32 does not allow in an address`,
-      };
-
-    const key = canonicalLnurl(r.lnurl);
-    if (seen.has(key))
-      return {
-        ok: false,
-        why: `${r.lnurl} is listed twice, which is one party with two shares`,
-      };
-    seen.add(key);
-    sum += r.shareBps;
-  }
-
-  if (sum !== DONATION_BPS_TOTAL)
-    return {
-      ok: false,
-      why: `those shares sum to ${sum} basis points and 22A says exactly `
-        + `${DONATION_BPS_TOTAL}: the player's donation is not what that set hands out`,
-    };
-  return { ok: true, why: `${recipients.length} recipients sharing exactly ${sum} basis points` };
-}
-
-const DONATION_SET_MAX_RECIPIENTS = 2048;
-function keySetStands(recipients) {
-  if (recipients.length > DONATION_SET_MAX_RECIPIENTS) return { ok: false, why: `a set of keys names at most ${DONATION_SET_MAX_RECIPIENTS} recipients, this one ${recipients.length}` };
-  let sum = 0;
-  const seen = new Set();
-  for (const [at, r] of recipients.entries()) {
-    if (!r || r.lnurl !== undefined)
-      return { ok: false, why: `recipient ${at} names an LNURL in a set of keys: a set pays keys or LNURLs, never both` };
-    if (!isRecipientKey(r.recipientPk))
-      return { ok: false, why: `recipient ${at} is no 33-byte compressed secp256k1 key` };
-    if (!Number.isInteger(r.shareBps) || r.shareBps < 0)
-      return { ok: false, why: `recipient ${at} has no whole share in basis points` };
-    if (typeof r.label !== 'string' || r.label.length > RECIPIENT_LABEL_MAX)
-      return { ok: false, why: `recipient ${at} has no label of at most ${RECIPIENT_LABEL_MAX} characters` };
-    const key = toHex(r.recipientPk);
-    if (seen.has(key)) return { ok: false, why: `key ${key.slice(0, 16)}… is listed twice, which is one party with two shares` };
-    seen.add(key);
-    sum += r.shareBps;
-    if (r.contribution !== undefined && r.contribution !== null) {
-      if (r.vesting) return { ok: false, why: `recipient ${at} vests and carries an agreement: one or the other` };
-      if (r.shareBps !== 0) return { ok: false, why: `recipient ${at} carries an agreement and starts at share 0, not ${r.shareBps}` };
-      const a = agreementStands(r.contribution.agreement);
-      if (!a.ok) return { ok: false, why: `recipient ${at}'s agreement: ${a.why}` };
-      if (toHex(r.contribution.agreement.recipientPk) !== toHex(r.recipientPk)) return { ok: false, why: `recipient ${at}'s agreement names another key` };
-      if (!(r.contribution.signature instanceof Uint8Array) || r.contribution.signature.length !== 64) return { ok: false, why: `recipient ${at}'s agreement carries no 64-byte signature of the contributor` };
-    }
-    if (r.vesting !== undefined && r.vesting !== null) {
-      const v = r.vesting;
-      if (!Number.isInteger(v.targetBps) || v.targetBps < 0 || v.targetBps > DONATION_BPS_TOTAL) return { ok: false, why: `recipient ${at} vests to no share in basis points` };
-      if (!Number.isInteger(v.startHeight) || v.startHeight < 0) return { ok: false, why: `recipient ${at} vests from no block height` };
-      if (!Number.isInteger(v.days) || v.days < 1 || v.days > 65535) return { ok: false, why: `recipient ${at} vests over no whole number of days (1-65535)` };
-    }
-  }
-  if (sum !== DONATION_BPS_TOTAL)
-    return { ok: false, why: `those shares sum to ${sum} basis points and 22A says exactly ${DONATION_BPS_TOTAL}` };
-  const vesting = recipients.filter((r) => r.vesting || r.contribution);
-  if (vesting.length) {
-    const target = vesting.reduce((t, r) => t + (r.vesting ? r.vesting.targetBps : agreementStands(r.contribution.agreement).targetBps), 0);
-    const others = recipients.filter((r) => !r.vesting && !r.contribution).reduce((t, r) => t + r.shareBps, 0);
-    if (target > DONATION_BPS_TOTAL) return { ok: false, why: `the vesting targets sum to ${target} basis points, more than ${DONATION_BPS_TOTAL}` };
-    if (target < DONATION_BPS_TOTAL && others === 0) return { ok: false, why: 'the vesting targets leave a rest and no other recipient holds a share to scale into it' };
-  }
-  return { ok: true, why: `${recipients.length} keys sharing exactly ${sum} basis points` };
-}
-
-const payeeOf = (r) => (r && r.recipientPk !== undefined ? { recipientPk: r.recipientPk, label: r.label } : { lnurl: r && r.lnurl });
-
-function splitDonation({ donationMsat, recipients }) {
-  if (isTwoSets(recipients)) return splitTwoSets({ donationMsat, networkSet: recipients.network, gameSet: recipients.game });
-  if (typeof donationMsat !== 'bigint')
-    return { owed: false, why: 'a donation is BigInt millisatoshi' };
-  if (donationMsat < 0n)
-    return { owed: false, why: 'a donation cannot be negative' };
-
-  if (donationMsat === 0n)
-    return {
-      owed: true,
-      shares: (Array.isArray(recipients) ? recipients : []).map((r) => ({
-        ...payeeOf(r), amountMsat: 0n,
-      })),
-      why: 'donations are off for this entry, and the set is irrelevant to it',
-    };
-
-  const stands = donationSetStands(recipients);
-  if (!stands.ok) return { owed: false, why: stands.why };
-
-  const shares = recipients.map((r) => ({
-    ...payeeOf(r),
-    amountMsat: (donationMsat * BigInt(r.shareBps)) / BigInt(DONATION_BPS_TOTAL),
-  }));
-
-  const handed = shares.reduce((sum, s) => sum + s.amountMsat, 0n);
-  shares[0].amountMsat += donationMsat - handed;
-
-  const total = shares.reduce((sum, s) => sum + s.amountMsat, 0n);
-  if (total !== donationMsat)
-    throw new Error(`donation split broken: ${total} of ${donationMsat}`);
-
-  return { owed: true, shares, why: `${donationMsat} split over ${shares.length} recipients` };
-}
-
-function splitTwoSets({ donationMsat, networkSet, gameSet }) {
-  if (typeof donationMsat !== 'bigint') return { owed: false, why: 'a donation is BigInt millisatoshi' };
-  if (donationMsat < 0n) return { owed: false, why: 'a donation cannot be negative' };
-  if (donationMsat > 0n && paysKeys(networkSet) !== paysKeys(gameSet))
-    return { owed: false, why: 'a round\'s two donation sets pay keys or LNURLs alike, never one of each' };
-  const protocolMsat = donationMsat / 2n;
-  const protocol = splitDonation({ donationMsat: protocolMsat, recipients: networkSet });
-  if (!protocol.owed) return { owed: false, why: `the protocol devs' set: ${protocol.why}` };
-  const game = splitDonation({ donationMsat: donationMsat - protocolMsat, recipients: gameSet });
-  if (!game.owed) return { owed: false, why: `the game dev's set: ${game.why}` };
-  const keyOf = (sh) => (sh.recipientPk instanceof Uint8Array ? `k:${toHex(sh.recipientPk)}` : `l:${canonicalLnurl(sh.lnurl)}`);
-  const merged = new Map();
-  for (const sh of [...protocol.shares, ...game.shares]) {
-    const k = keyOf(sh);
-    if (merged.has(k)) merged.get(k).amountMsat += sh.amountMsat;
-    else merged.set(k, { ...sh });
-  }
-  const shares = [...merged.values()];
-  const total = shares.reduce((t, sh) => t + sh.amountMsat, 0n);
-  if (total !== donationMsat) throw new Error(`two-set donation split broken: ${total} of ${donationMsat}`);
-  return { owed: true, shares, protocol: protocol.shares, game: game.shares, protocolMsat, gameMsat: donationMsat - protocolMsat,
-    why: `${donationMsat} msat: ${protocolMsat} to the protocol devs, ${donationMsat - protocolMsat} to the game dev, ${shares.length} recipient(s)` };
-}
-
-function donationOutputsExpected(entry, recipients) {
-  const named = (entry && entry.donationOutpoints) || [];
-  if (!entry || typeof entry.donationMsat !== 'bigint') return { ok: false, why: 'that entry names no donation' };
-  if (!donationSetPaysKeys(recipients)) {
-    if (named.length) return { ok: false, why: 'that round\'s donation set pays LNURLs, and the entry names donation outputs' };
-    return { ok: true, outputs: [], why: 'the set pays LNURLs: no output in the federation' };
-  }
-  const split = splitDonation({ donationMsat: entry.donationMsat, recipients });
-  if (!split.owed) return { ok: false, why: split.why };
-  const owed = split.shares.filter((sh) => sh.amountMsat > 0n);
-  if (named.length !== owed.length)
-    return { ok: false, why: `that entry names ${named.length} donation output(s) and its donation of ${entry.donationMsat} msat owes ${owed.length}` };
-  return { ok: true, outputs: owed.map((sh, i) => ({ outpoint: named[i], recipientPk: sh.recipientPk, amountMsat: sh.amountMsat })),
-    why: `${owed.length} donation output(s), ${entry.donationMsat} msat` };
-}
-
-function donationAfterFailures({ shares, failed = [] }) {
-  const out = new Set(failed);
-  const paid = [];
-  const unpaid = [];
-  for (const s of shares) (out.has(s.lnurl) ? unpaid : paid).push({ ...s });
-
-  return {
-    paid,
-    unpaid,
-    paidMsat: paid.reduce((sum, s) => sum + s.amountMsat, 0n),
-    unpaidMsat: unpaid.reduce((sum, s) => sum + s.amountMsat, 0n),
-    entryStands: true,
-    why: unpaid.length
-      ? `${unpaid.length} recipient(s) unreachable; their share is not redistributed`
-      : 'every recipient was paid its share',
-  };
-}
-
-const donatedMsat = (entries) =>
-  entries.filter((e) => !isRefund(e.outcome)).reduce((sum, e) => sum + e.donationMsat, 0n);
-
-function encodeDonationSet(recipients) {
-  const stands = donationSetStands(recipients);
-  if (!stands.ok) throw new Error(`that set does not stand: ${stands.why}`);
-  if (donationSetPaysKeys(recipients) && recipients.some((r) => r.vesting || r.contribution)) {
-    const w = new Writer();
-    w.u8(TYPE_DONATION_SET_KEYS_VESTING);
-    w.u16(PROTOCOL_VERSION);
-    w.vec(recipients, (r, ww) => { ww.bytes(r.recipientPk, RECIPIENT_KEY_BYTES); ww.u16(r.shareBps); ww.str(r.label);
-      if (r.vesting) { ww.u8(1); ww.u16(r.vesting.targetBps); ww.u32(r.vesting.startHeight); ww.u16(r.vesting.days); }
-      else if (r.contribution) { const ab = encodeContributionAgreement(r.contribution.agreement); ww.u8(2); ww.u16(ab.length); ww.bytes(ab, ab.length); ww.bytes(r.contribution.signature, 64); }
-      else ww.u8(0); });
-    return w.finish();
-  }
-  if (donationSetPaysKeys(recipients)) {
-    const w = new Writer();
-    w.u8(TYPE_DONATION_SET_KEYS);
-    w.u16(PROTOCOL_VERSION);
-    w.vec(recipients, (r, ww) => { ww.bytes(r.recipientPk, RECIPIENT_KEY_BYTES); ww.u16(r.shareBps); ww.str(r.label); });
-    return w.finish();
-  }
-
-  const w = new Writer();
-  w.u8(TYPE_DONATION_SET);
-  w.u16(PROTOCOL_VERSION);
-  w.vec(recipients, (r, ww) => {
-    ww.str(canonicalLnurl(r.lnurl));
-    ww.u16(r.shareBps);
-  });
-  return w.finish();
-}
-
-function decodeDonationSet(bytes) {
-  const r = new Reader(bytes);
-  const type = r.u8();
-  if (type === TYPE_DONATION_SET_KEYS) {
-    if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
-    const recipients = r.vec((rr) => ({ recipientPk: rr.bytes(RECIPIENT_KEY_BYTES), shareBps: rr.u16(), label: rr.str() }));
-    if (r.at !== bytes.length) throw new Error('trailing bytes after the donation set');
-    const stands = donationSetStands(recipients);
-    if (!stands.ok) throw new Error(`that set does not stand: ${stands.why}`);
-    return recipients;
-  }
-  if (type === TYPE_DONATION_SET_KEYS_VESTING) {
-    if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
-    const recipients = r.vec((rr) => {
-      const x = { recipientPk: rr.bytes(RECIPIENT_KEY_BYTES), shareBps: rr.u16(), label: rr.str() };
-      const has = rr.u8();
-      if (has > 2) throw new Error('an entry flag is 0, 1 (vesting) or 2 (a contribution agreement)');
-      if (has === 1) x.vesting = { targetBps: rr.u16(), startHeight: rr.u32(), days: rr.u16() };
-      if (has === 2) { const n = rr.u16(); x.contribution = { agreement: decodeContributionAgreement(rr.bytes(n)), signature: rr.bytes(64) }; }
-      return x;
-    });
-    if (r.at !== bytes.length) throw new Error('trailing bytes after the donation set');
-    if (!recipients.some((x) => x.vesting || x.contribution)) throw new Error('a vesting set names no vesting entry or agreement: it is the plain set');
-    const stands = donationSetStands(recipients);
-    if (!stands.ok) throw new Error(`that set does not stand: ${stands.why}`);
-    return recipients;
-  }
-  if (type !== TYPE_DONATION_SET) throw new Error('not a donation set');
-  if (!speaksVersion(r.u16())) throw new Error('unknown protocol version');
-  const recipients = r.vec((rr) => ({ lnurl: rr.str(), shareBps: rr.u16() }));
-  if (r.at !== bytes.length) throw new Error('trailing bytes after the donation set');
-
-  const stands = donationSetStands(recipients);
-  if (!stands.ok) throw new Error(`that set does not stand: ${stands.why}`);
-
-  for (const [at, r] of recipients.entries())
-    if (r.lnurl !== canonicalLnurl(r.lnurl))
-      throw new Error(
-        `recipient ${at} is not canonical: a set has one encoding, and these `
-        + 'bytes are not it');
-
-  return recipients;
-}
-
-const donationSetId = (recipients) =>
-  taggedHash(TAG.donationSet, encodeDonationSet(recipients));
-
-function donationSetMatchesRound(contract, recipients) {
-  if (!contract || !(contract.donationSetId instanceof Uint8Array)
-      || contract.donationSetId.length !== 32)
-    return { ok: false, why: 'that round names no donation set' };
-
-  let id;
-  try { id = donationSetId(recipients); }
-  catch (e) { return { ok: false, why: e.message }; }
-
-  const same = bytesEqual(id, contract.donationSetId);
-  return same
-    ? { ok: true, why: 'that is the set this round named' }
-    : {
-      ok: false,
-      why: 'that set is not the one this round named, and 22A says it cannot '
-        + 'change after entry',
-    };
-}
-
-const VESTING_DAY_BLOCKS = 144;
-const VESTING_STEPS_BACK = 2;
-function vestedSetsNear(recipients, height, steps = VESTING_STEPS_BACK) {
-  const out = [], seen = new Set(), h = Number(height) || 0;
-  for (let k = 0; k <= steps; k++) {
-    const set = vestedShares(recipients, Math.max(0, h - k * VESTING_DAY_BLOCKS));
-    const key = Array.isArray(set) ? set.map((r) => r.shareBps).join(',') : String(k);
-    if (!seen.has(key)) { seen.add(key); out.push(set); }
-  }
-  return out;
-}
-function vestedShares(recipients, height, shareOf = undefined) {
-  if (Array.isArray(recipients) && recipients.some((r) => r && r.contribution)) return setSharesAt(recipients, height, shareOf || (() => 0));
-  if (!Array.isArray(recipients) || !recipients.some((r) => r && r.vesting)) return recipients;
-  const h = Number(height) || 0;
-  const now = recipients.map((r) => {
-    if (!r.vesting) return null;
-    const { targetBps, startHeight, days } = r.vesting;
-    const elapsed = h < startHeight ? 0 : Math.min(days, Math.floor((h - startHeight) / VESTING_DAY_BLOCKS));
-    return r.shareBps + Math.trunc(((targetBps - r.shareBps) * elapsed) / days);
-  });
-  const vested = now.reduce((t, x) => t + (x === null ? 0 : x), 0);
-  const othersBase = recipients.reduce((t, r) => t + (r.vesting ? 0 : r.shareBps), 0);
-  const rest = DONATION_BPS_TOTAL - vested;
-  const out = recipients.map((r, i) => ({ recipientPk: r.recipientPk, label: r.label,
-    shareBps: r.vesting ? now[i] : (othersBase > 0 ? Math.max(0, Math.floor((r.shareBps * rest) / othersBase)) : 0) }));
-  if (rest < 0) {
-    let excess = -rest;
-    for (let moved = true; excess > 0 && moved;) {
-      moved = false;
-      for (const [i, r] of recipients.entries()) {
-        if (excess <= 0) break;
-        if (!r.vesting || out[i].shareBps <= Math.max(0, r.vesting.targetBps)) continue;
-        out[i].shareBps -= 1; excess -= 1; moved = true;
-      }
-    }
-  }
-  let short = DONATION_BPS_TOTAL - out.reduce((t, x) => t + x.shareBps, 0);
-  for (let moved = true; short < 0 && moved;) {
-    moved = false;
-    for (const x of out) {
-      if (short >= 0) break;
-      if (x.shareBps > 0) { x.shareBps -= 1; short += 1; moved = true; }
-    }
-  }
-  const first = recipients.findIndex((r) => !r.vesting);
-  const to = first >= 0 ? first : 0;
-  if (short > 0) out[to].shareBps += short;
-  return out;
 }
 
 // ---- arena-protocol/src/arena-lock.js
@@ -20606,7 +20940,10 @@ async function federationGateways(client) {
   if (!listedOf.has(client)) listedOf.set(client, (async () => { try { const l = JSON.parse(await client.gateways()); return Array.isArray(l) ? l : []; } catch { return []; } })());
   return listedOf.get(client);
 }
-const withinMs = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${what}: no answer in ${ms / 1000} s`)), ms))]);
+const withinMs = (p, ms, what) => {
+  let timer;
+  return Promise.race([p, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${what}: no answer in ${ms / 1000} s`)), ms); })]).finally(() => clearTimeout(timer));
+};
 async function invoiceThroughGateways(client, amountMsat, order = [], { timeoutMs = GATEWAY_INVOICE_MS, nowMs = () => Date.now() } = {}) {
   const list = order.length ? order : [''];
   const tried = [];
@@ -25541,6 +25878,7 @@ async function readJoin(named, fetcher) {
     federation: named.federation,
     chain: {
       headers: headerSources(named.chainFrom).map((u) => httpProvider(u.replace(/\/+$/, '') + '/headers', { tag: sourceKey(u) })),
+      seatsRead: contract.nodes, bond: named.bond,
       bonds: await (async () => {
         const found = await committeeBonds({ bond: named.bond, nodes: named.nodes, committee: contract.nodes, fetcher, enough: COMMITTEE_BONDS_ASKED });
         return found.length ? found.slice(0, COMMITTEE_BONDS_ASKED).map((b) => bondProvider(b.where, { fetcher, body: b.body }))
@@ -25743,7 +26081,7 @@ async function stakeFor(round, { signerNodes, curve, random, playerPubkey, neede
     preimage, signerNodes, roundId: round.id, playerPubkey,
     ephemeralSecret, ephemeralPubkey: curve.pointX(ephemeralSecret),
     coefficients: Array.from({ length: needed - 1 }, () => scalarFrom32(random(32)) % FIELD),
-    needed, curve,
+    needed, curve, bound: bindsHandout(round.protocolVersion),   // kanban #7315
   });
   if (!dealt.ok) throw new Error(dealt.why);
 
@@ -27915,6 +28253,110 @@ function playOwnerDigest({ seatPubkey, nonce, entryId }) {
   return taggedHash(TAG.playSocketOwner, msg);
 }
 
+// ---- arena-client/src/entry-elsewhere.js
+
+
+const ENTRY_HOME_HEAD_MS = 3000;
+const ENTRY_SEAT_PROOF_MS = 2000;
+const ENTRY_SEATS_HEAD_MS = 15000;   // one answer's time (client.js ENTRY_ANSWER_MS)
+const ENOUGH = 3, FULL_TABLE = 5;
+const TOOK = 'took', REFUSES = 'refuses';
+const entryRefused = (e) => /^the node refused the entry/.test(String(e && e.message)) && !(e.status >= 500);
+const entryNotReady = (e) => /publish the handout first|that round is not seated yet/.test(e.message);   // behind on the round: no word on the entry
+const reasonWithoutTimes = (e) => e.message.replace(/\d+/g, '');   // seats give one reason with their own times in it
+
+class EntryVotes {
+  asked = new Map();   // address -> its post, made once
+  said = new Map();    // address -> { url, voice: TOOK | REFUSES | null, error }
+  seats = [];          // [{ key, urls }], those that proved their key; none are asked to while the home seat answers in time
+  constructor(post) { this.post = post; }
+
+  ask(url, tries) {
+    const say = (voice, error) => { this.said.set(url, { url, voice, error }); if (error) throw error; };
+    if (!this.asked.has(url)) this.asked.set(url, this.post(url, tries).then(() => say(TOOK), (e) => say(entryRefused(e) && !entryNotReady(e) ? REFUSES : null, e)));
+    return this.asked.get(url);
+  }
+
+  of(voice) {
+    return this.seats.filter(({ urls }) => urls.every((u) => this.said.has(u)))
+      .map(({ urls }) => seatVoice(urls.map((u) => this.said.get(u)), (s) => s.voice)).filter((s) => s && s.voice === voice);
+  }
+
+  get full() { return this.seats.length >= FULL_TABLE; }
+
+  refusal() {
+    const refused = this.of(REFUSES);
+    const weight = (r) => 2 * refused.filter((x) => reasonWithoutTimes(x.error) === reasonWithoutTimes(r.error)).length + (r.url === this.home ? 0 : 1);
+    return refused.length ? refused.reduce((a, b) => (weight(b) > weight(a) ? b : a)).error : null;
+  }
+
+  against() { return this.of(REFUSES).length >= ENOUGH && this.of(TOOK).length < ENOUGH ? this.refusal() : null; }
+
+  heldBy(agreed) {
+    const bySeat = agreed || this.full;
+    return (holders) => {
+      for (const url of holders) { this.said.set(url, { url, voice: TOOK }); this.asked.set(url, Promise.resolve()); }
+      if (bySeat ? this.of(TOOK).length < ENOUGH : !holders.length) return false;
+      for (const { url, voice } of this.said.values()) if (!voice) this.asked.delete(url);
+      return true;
+    };
+  }
+
+  async take({ home, homeTries, others, keys, verify, fetcher, bound = false, headMs = ENTRY_HOME_HEAD_MS }) {
+    this.home = home;
+    const atHome = this.ask(home, homeTries).then(() => home);
+    const homeTakes = atHome.catch(() => new Promise(() => {}));
+    let timer;
+    const soon = await Promise.race([atHome.catch(() => 'no'), new Promise((res) => { timer = setTimeout(res, headMs, null); })]);
+    clearTimeout(timer);
+    if (!others.length || soon === home) return atHome;
+
+    const proofs = seatsOf([home, ...others], { keys, verify, fetcher, bound, ms: ENTRY_SEAT_PROOF_MS, ask: true })
+      .then((seats) => { this.seats = seats.filter((s) => s.key); });
+    if (await Promise.race([proofs, homeTakes])) return home;
+    const seatUrls = new Set(this.seats.flatMap((s) => s.urls));
+    const own = this.seats.find((s) => s.urls.includes(home));
+    const turns = this.seats.filter((s) => s !== own).map((s) => s.urls);
+    if (own && own.urls.length > 1) turns[0] = [...own.urls.filter((u) => u !== home), ...(turns[0] || [])];
+    const rest = others.filter((u) => !seatUrls.has(u));
+
+    return new Promise((resolve, reject) => {
+      let open = 0, homeError = null, held = false, wait = null, done = false;
+      const end = (how, value) => { done = true; clearTimeout(timer); clearTimeout(wait); how(value); };
+      const agreed = () => this.of(REFUSES).length >= ENOUGH;
+      const refuse = () => end(reject, Object.assign(this.refusal() || homeError, { agreed: agreed(), unheard: !entryRefused(homeError) }));
+      const settle = () => {
+        if (homeError && agreed()) refuse();
+        else if (held && homeError && [...seatUrls].every((u) => this.said.has(u))) end(resolve, home);
+        else if (!open && !turns.length && !rest.length) refuse();
+        else if (!open) one();
+      };
+      const watch = (url) => {
+        const mayBeHome = url === home || seatUrls.has(url);
+        open++;
+        this.ask(url, url === home || this.seats.some((s) => s.urls[0] === url) ? undefined : 1).then(() => {
+          open--;
+          if (done || mayBeHome) return done || end(resolve, url);
+          if (!held) { held = true; wait = setTimeout(() => { if (!agreed()) end(resolve, home); }, this.full ? ENTRY_SEATS_HEAD_MS : headMs); }
+          settle();
+        }, (error) => {
+          open--; if (url === home) homeError = error;
+          if (!done) settle();
+        });
+      };
+      const all = () => { clearTimeout(timer); for (const url of [...turns.splice(0).flat(), ...rest.splice(0)]) watch(url); };
+      const one = () => {
+        if (!turns.length) return all();
+        clearTimeout(timer);
+        turns.shift().forEach(watch);
+        timer = setTimeout(all, headMs);
+      };
+      watch(home);
+      if (!soon) all();
+    });
+  }
+}
+
 // ---- arena-protocol/src/donation-keys.js
 
 
@@ -28908,17 +29350,18 @@ function agrees(mine, theirs, what) {
 const MARK_INPUT_WAIT_MS = 10000;
 
 const FEED_WINDOW = 32;
+const HOME_WINDOW = 8;
+const BEHIND_ANSWER = 'error the home seat is still being fed the batches it missed';
 async function postEntry(url, body, { fetcher = (...a) => fetch(...a), tries = 16, waitMs = 500, answerMs = ENTRY_ANSWER_MS, headers = null } = {}) {
   for (let n = 0; ; n++) {
     const r = await entryAnswered(fetcher, url, body, answerMs, headers);
     if (r.status === 201) return r;
+    if (r.status >= 500) throw new Error(`the node did not take the entry: its address answered ${r.status}`);
     const said = entryWords(r.bytes);
-    if (n + 1 >= tries || !/publish the handout first|that round is not seated yet/.test(said)) throw new Error(`the node refused the entry: ${said}`);
+    if (n + 1 >= tries || !/publish the handout first|that round is not seated yet/.test(said)) throw Object.assign(new Error(`the node refused the entry: ${said}`), { status: r.status });
     await new Promise((res) => setTimeout(res, waitMs));
   }
 }
-
-const UNSEATED_REFUSAL = /publish the handout first|not one of the signer nodes|that round is not seated yet|not seated/;
 
 const ENTRY_BACKOFF_MS = 2000;
 const ENTRY_BACKOFF_MAX_MS = 60000;
@@ -28933,22 +29376,31 @@ const BATCH_ANSWER_MS = 5000;
 const PEER_ANSWER_MS = BATCH_ANSWER_MS;
 
 const FINISH_WAIT_MS = 300;
+const PEERS_MORE_MS = 500;
+const GAP_WAIT_MS = 60000;
+const FINISH_CUT_MS = 35000;
 const FINAL_RELINK_EVERY_MS = 1000;
+const MARK_WINDOW = 8;
+const MARK_BACKOFF_MAX_MS = 4000;
+const MARK_NEVER = /ticks behind (?:the round's|this seat's) clock|refused that mark for lag|^error (?:that first mark is refused: )?FORFEIT|ENTRY_VOID|^error equivocation at tick/;
+const MARK_OFF_CHAIN = /does not follow the chain head/;
+const notReached = (e) => !!e && (e instanceof TypeError || e.name === 'TimeoutError' || e.name === 'AbortError');
+const unheard = (a) => typeof a === 'string' && (a.startsWith(CLOSED) ? !/^closed: (?:there is )?no socket/.test(a) : a.startsWith('error the node did not answer'));
 const RUN_ENDING_WORDS = Object.freeze({ 1: 'DELIVERED', 2: 'WRECKED', 3: 'MISSED' });
 
 const LOCK_HAND_MS = 120000;
 const LOCK_ACCEPT_HEAD_MS = 3000;   // the lock client's acceptance first; the seats' own check after it
 
 const ENTRY_ANSWER_MS = 15000;
-async function entryProofHeadersFor(entryIdBytes, sign, signPlayer = null) {
+async function entryProofHeadersFor(entryIdBytes, sign, signPlayer = null, entryBytes = null) {
   if (typeof sign !== 'function') return null;
   try {
     const sig = await sign(entryProofDigest(entryIdBytes));
     if (!(sig && sig.length === 64)) return null;
     let tail = null;
-    if (typeof signPlayer === 'function') { try { const t = await signPlayer(dayEntryPlayerDigest(entryIdBytes), entryIdBytes); tail = t && t.length === 64 ? t : null; } catch { tail = null; } }
+    if (typeof signPlayer === 'function') { try { const t = await signPlayer(dayEntryPlayerDigest(entryIdBytes), entryIdBytes, entryBytes); tail = t && t.length === 64 ? t : null; } catch (e) { if (e && e.stop) throw e; tail = null; } }
     return { [ENTRY_PROOF_HEADER]: toHex(sig) + (tail ? toHex(tail) : '') };
-  } catch { return null; }
+  } catch (e) { if (e && e.stop) throw e; return null; }
 }
 async function entryAnswered(fetcher, url, body, ms = ENTRY_ANSWER_MS, headers = null) {
   let timer;
@@ -28965,21 +29417,29 @@ const entryWords = (bytes) => new TextDecoder().decode(bytes.subarray(0, 4096)).
 
 const ENTRY_HELD_WAIT_MS = 60000;
 const ENTRY_HELD_EVERY_MS = 1000;
-async function entryHeldAnywhere(mine, seats, { until, fetcher = (...a) => fetch(...a) } = {}) {
-  const id = toHex(mine);
+async function entryHeldAnywhere(mine, seats, { until, enough, fetcher = (...a) => fetch(...a) } = {}) {
+  const id = toHex(mine), held = new Set(), reading = new Map();
+  const read = async (seat) => {
+    try {
+      const r = await fetcher(`${String(seat).replace(/\/+$/, '')}/entry?id=${id}`, { signal: AbortSignal.timeout(ENTRY_ANSWER_MS) });
+      if (r.status !== 200) return;
+      agrees(mine, entryId(decodeEntryContract(await bytesCapped(r, ENTRY_ANSWER_BYTES_MAX))), 'entry');   // kanban #4027: read to a bound
+      held.add(seat);
+    } catch { /* not held, as far as this seat says */ }
+  };
   while (Date.now() < until) {
-    const held = await Promise.all(seats.map(async (seat) => {
-      try {
-        const r = await fetcher(`${String(seat).replace(/\/+$/, '')}/entry?id=${id}`, { signal: AbortSignal.timeout(ENTRY_ANSWER_MS) });
-        if (r.status !== 200) return false;
-        return agrees(mine, entryId(decodeEntryContract(await bytesCapped(r, ENTRY_ANSWER_BYTES_MAX))), 'entry');   // kanban #4027: read to a bound
-      } catch { return false; }
-    }));
-    if (held.some(Boolean)) return true;
-    await new Promise((res) => setTimeout(res, ENTRY_HELD_EVERY_MS));
+    const next = new Promise((res) => setTimeout(res, ENTRY_HELD_EVERY_MS));
+    for (const s of seats) if (!held.has(s) && !reading.has(s)) reading.set(s, read(s).finally(() => reading.delete(s)));
+    await Promise.race([Promise.all(reading.values()), next]);
+    if (enough([...held])) return true;
+    await next;
   }
-  return false;
+  while (reading.size && !enough([...held])) await Promise.race(reading.values());
+  return enough([...held]);
 }
+
+const HOME_SOCKET_WAIT_MS = 3000;
+const ENTRY_RELAYED_WAIT_MS = 3000;
 
 const OPENED_ROUNDS = new Map();
 
@@ -29018,20 +29478,22 @@ function roundSeatsOf(rows, committees) {
 }
 
 const JOINED_ENOUGH = 5, JOIN_GRACE_MS = 1500;
-function joinsOf({ peers, joinOn, needed = Infinity, homeTook = 1, keep = () => {}, graceMs = JOIN_GRACE_MS, enough = JOINED_ENOUGH, seats = null, homeSeat = null }) {
+function joinsOf({ peers, joinOn, needed = Infinity, homeTook = 1, keep = () => {}, graceMs = JOIN_GRACE_MS, enough = JOINED_ENOUGH, seats = null, homeSeat = null, takers = null, ceilingMs = 0 }) {
   const joins = peers.map((base) => ({ base, ok: false, why: 'no answer yet', pending: true }));
   keep(joins);
   if (!peers.length) return Promise.resolve(joins);
   return new Promise((done) => {
     let answered = 0, took = homeTook, timer = null;   // the home seat took it (0: an unseated home seat refused it, kanban #5956)
-    const end = () => { clearTimeout(timer); joins.roundHolds = roundHolds(); done(joins); };
+    let ceiling = null;
+    const end = () => { clearTimeout(timer); clearTimeout(ceiling); joins.roundHolds = roundHolds(); done(joins); };
     const held = new Set(homeTook && homeSeat ? [homeSeat] : []), keyAt = new Map((seats || []).flatMap((c) => c.of.flatMap((x) => x.bases.map((b) => [b, x.node]))));
     const roundHolds = () => needed === Infinity && !!seats && seats.length > 0 && seats.every((c) => c.need > 0 && c.of.filter((x) => held.has(x.node)).length >= c.need);
     peers.forEach((base, i) => joinOn(base).then((j) => {
       joins[i] = j; answered++; if (j.ok) { took++; if (keyAt.has(base)) held.add(keyAt.get(base)); }
-      if (answered === peers.length || took >= needed || roundHolds()) end();
+      if (answered === peers.length || (takers?.() ?? took) >= needed || roundHolds()) end();
       else if (needed === Infinity && took >= enough && timer === null) timer = setTimeout(end, graceMs);
     }));
+    if (ceilingMs) ceiling = setTimeout(end, ceilingMs);
   });
 }
 
@@ -29169,6 +29631,10 @@ class Client {
     this.marksTimedOut = 0;       // marks never sent: a node did not hold their inputs in time
     this.marksTimedOutWhy = null;
     this.pendingLink = null;      // { id, bytes, tick }: stored by some node, not carried by the committee
+    this.marks = new Map();       // id (hex) -> { id, bytes, tick, prev }, prev the id (hex) of the mark before it
+    this.markFeeds = new Map();   // base -> { at: the newest mark that seat holds (hex; undefined: not known), out, running, ... }
+    this.marksCaughtUp = 0;       // marks a seat had missed and took later
+    this.marksOut = 0;            // seats that refused a mark of the run for good: asked for no mark any more
     this.marksHeadRecovered = 0;  // heads read back from the nodes after a mark neither carried nor pending
     this.marksRelinked = 0;       // pending links re-sent until the committee carried them
     this.publishing = null;
@@ -29179,6 +29645,10 @@ class Client {
     this.peerAnswerMs = PEER_ANSWER_MS;
     this.peersUnanswered = 0;     // peer links dropped for a batch unanswered within peerAnswerMs (kanban #3214)
     this.homeHolds = 0;           // how many of `published` the home seat holds; the rest the peers carried (kanban #3215)
+    this.tabDropped = 0;          // how many of `published` are out of the tab's storage again: five seats hold them (kanban #6126)
+    this.homeFeeding = null;      // the one feed of what the home seat missed that is running (kanban #6074)
+    this.nobodyReached = false;   // the last batch reached no seat at all: the player's own line (kanban #6126)
+    this.carrying = null;         // where in `published` the batch stands that the peers are asked for and nobody has taken yet
     this.homeCaughtUp = 0;        // batches the peers carried that were fed back to the home seat afterwards (kanban #3215)
 
     this.ghosts = 0;
@@ -29189,6 +29659,7 @@ class Client {
     this.state = 'opening';
     this.reconnecting = null;
     this.resuming = false;
+    this.counting = false;        // `resume` counts what was offered, sent and held: nothing goes out (kanban #6074)
     this.drops = 0;
     this.tries = 0;
     this.backoff = 0;
@@ -29198,12 +29669,14 @@ class Client {
 
   async openRound(contract) {
     this.nodes = [...contract.nodes];
+    this.boundIdentity = bindsIdentity(contract.protocolVersion);
     this.gameVerifySlots = contract.gameVerifySlots || this.nodes.length;
     const mine = roundId(contract);
     const key = `${this.base}|${toHex(mine)}`;
     if (!OPENED_ROUNDS.has(key)) {
       const asked = (async () => {
-        const r = await fetch(`${this.base}/round`, { method: 'POST', body: encodeRoundContract(contract) });
+        let r; try { r = await fetch(`${this.base}/round`, { method: 'POST', body: encodeRoundContract(contract) }); } catch (e) { throw new Error(`the node did not take the round: no answer (${(e && e.message) || e})`); }
+        if (r.status >= 500) { try { await r.body?.cancel(); } catch { /* gone */ } throw new Error(`the node did not take the round: its address answered ${r.status}`); }
         if (r.status !== 201) throw new Error(`the node refused the round: ${(await reasonUpTo(r)).trim()}`);   // kanban #4017: read to a bound
         return agrees(mine, await bytesCapped(r, ID_ANSWER_BYTES_MAX), 'round');   // kanban #4027: read to a bound
       })();
@@ -29215,41 +29688,56 @@ class Client {
 
   async join(entry) {
     const mine = entryId(entry);
+    this.entryProofHeaders = await entryProofHeadersFor(mine, this.sign, this.signPlayer || null, encodeEntryContract(entry));   // kanban #4601: and the round key's, given one
     if (this.stakeLock && typeof this.stakeLock.onNamed === 'function') this.stakeLock.onNamed(mine);
-    let r;
-    this.entryProofHeaders = await entryProofHeadersFor(mine, this.sign, this.signPlayer || null);   // kanban #4601: and the round key's, given one
-    let homeRefused = null;
-    const unseatedHome = this.homeSeated === false && Array.isArray(this.peers) && this.peers.length > 0;
-    try { r = await postEntry(`${this.base}/entry`, encodeEntryContract(entry), { headers: this.entryProofHeaders, ...(unseatedHome ? { tries: 1 } : {}) }); } catch (e) {
-      if (/^the node refused the entry/.test(String(e && e.message))) {
-        if (!(unseatedHome && UNSEATED_REFUSAL.test(String(e.message)))) throw e;
-        homeRefused = e;
-        r = { status: 201, bytes: mine };
-      } else {
-        const seats = [this.base, ...(Array.isArray(this.peers) ? this.peers : [])];
-        if (!(await entryHeldAnywhere(mine, seats, { until: Date.now() + ENTRY_HELD_WAIT_MS }))) throw e;
-        r = { status: 201, bytes: mine };
+    const votes = new EntryVotes((seat, tries) => this.#postTo(seat, entry, tries));
+    let socket = null;
+    try {
+      const seat = await votes.take({ home: this.base, homeTries: this.homeSeated === false ? 1 : undefined, others: this.peers, keys: this.nodes, verify: this.verify, bound: this.boundIdentity, fetcher: (...a) => fetch(...a) });
+      if (seat !== this.base) {
+        const was = this.base;
+        this.base = seat;
+        this.homeKey = null;   // the new home seat's key is not the one Client.at proved: joinsOf counts no key for it
+        this.deliverTo([was, ...this.peers]);
+        socket = this.#socketFollowsHome();
       }
+    } catch (e) {
+      if (!e.unheard && /^the node refused the entry/.test(String(e && e.message))) throw e;
+      if (!this.peers.length && /^the node calls this entry /.test(String(e && e.message))) throw e;
+      if (!(await entryHeldAnywhere(mine, [this.base, ...this.peers], { until: Date.now() + ENTRY_HELD_WAIT_MS, enough: votes.heldBy(e.agreed) }))) throw e;
     }
 
     this.playerPubkey = entry.playerPubkey;
 
-    const joined = agrees(mine, r.bytes, 'entry');
     this.lockClaimed = [];
-    if (!homeRefused && this.stakeLock && typeof this.stakeLock.claimFor === 'function') this.lockClaimed.push(postLockClaim({ node: this.base, entryId: mine, claimFor: this.stakeLock.claimFor }));
+    if (this.stakeLock && typeof this.stakeLock.claimFor === 'function') this.lockClaimed.push(postLockClaim({ node: this.base, entryId: mine, claimFor: this.stakeLock.claimFor }));
 
     this.joinedEntry = entry;
-    const peerJoins = await this.#joinPeers(this.stakeLock && Number(this.stakeLock.needed) > 0 ? Number(this.stakeLock.needed) : Infinity, homeRefused ? 0 : 1);
-    if (homeRefused && !peerJoins.some((j) => j && j.ok)) throw homeRefused;
+    await this.#joinPeers(this.stakeLock && Number(this.stakeLock.needed) > 0 ? Number(this.stakeLock.needed) : Infinity, votes, votes.said.get(this.base)?.voice === TOOK ? 1 : 0);
+    const against = votes.against();
+    if (against && !(await entryHeldAnywhere(mine, votes.seats.flatMap((s) => s.urls), { until: Date.now() + ENTRY_RELAYED_WAIT_MS, enough: votes.heldBy(true) }))) throw against;
 
     if (this.stakeLock) {
       this.lockHanding = this.#handLocksUntilTaken(mine);
     }
-    return joined;
+    await socket;
+    return mine;
   }
 
-  #joinPeers(needed, homeTook = 1) {
-    return joinsOf({ peers: this.peers, joinOn: (base) => this.joinOn(base), needed, homeTook, keep: (joins) => { this.peerJoins = joins; }, seats: this.roundSeats, homeSeat: this.homeKey });
+  async #socketFollowsHome() {
+    if (this.connectingSock) return this.connectingSock.close();   // connect() carries the same attempt to the new seat
+    const old = this.sock;
+    if (!old) return;
+    this.sock = null;
+    for (const w of this.said.splice(0)) w(`${CLOSED}the home seat changed`);
+    old.close();
+    const again = this.connectFirst().then(() => { if (this.watchingWhat) this.watch(this.watchingWhat.round, this.watchingWhat.entry); }).catch(() => {});   // asked for while it was opening
+    await Promise.race([again, this.sleep(HOME_SOCKET_WAIT_MS)]);
+  }
+
+  #joinPeers(needed, votes, homeTook = 1) {
+    return joinsOf({ peers: this.peers, joinOn: (base) => this.joinOn(base, votes.ask(base, 1)), needed, homeTook, keep: (joins) => { this.peerJoins = joins; }, seats: this.roundSeats, homeSeat: this.homeKey,
+      takers: () => (votes.full ? votes.of(TOOK).length : null), ceilingMs: ENTRY_ANSWER_MS });
   }
 
   async #handLocksUntilTaken(mine) {
@@ -29344,6 +29832,7 @@ class Client {
   }
 
   peerLink(base) {
+    if (this.gone) return Promise.resolve({ sock: null, said: [], opening: null });
     const had = this.peerLinks.get(base);
     if (had && had.sock && had.sock.readyState === 1) return Promise.resolve(had);
     if (had && had.opening) return had.opening;
@@ -29371,6 +29860,7 @@ class Client {
   }
 
   async sendPeer(base, message, within = 0) {
+    if (this.gone) return `${CLOSED}no socket, the page is on its way out`;
     const link = await this.peerLink(base);
     if (!link.sock || link.sock.readyState !== 1) return `${CLOSED}no socket to ${base}`;
     return new Promise((r) => {
@@ -29393,13 +29883,19 @@ class Client {
     });
   }
 
-  async joinOn(base) {
+  async #postTo(seat, entry, tries) {
+    const fetcher = seat === this.base ? undefined : (u, o) => fetch(u, { ...o, keepalive: true });
+    const a = await postEntry(`${seat}/entry`, encodeEntryContract(entry), { headers: this.entryProofHeaders || null, tries, fetcher });   // with its proof (#3824)
+    return agrees(entryId(entry), a.bytes, 'entry');
+  }
+
+  async joinOn(base, posted = null) {
     try {
-      const p = await entryAnswered((u, o) => fetch(u, { ...o, keepalive: true }), `${base}/entry`, encodeEntryContract(this.joinedEntry), ENTRY_ANSWER_MS, this.entryProofHeaders || null);   // bounded (kanban #3596); with its proof (#3824)
-      if (p.status === 201 && this.stakeLock && typeof this.stakeLock.claimFor === 'function')
+      await (posted || this.#postTo(base, this.joinedEntry, 1));   // bounded (kanban #3596)
+      if (this.stakeLock && typeof this.stakeLock.claimFor === 'function')
         (this.lockClaimed = this.lockClaimed || []).push(postLockClaim({ node: base, entryId: entryId(this.joinedEntry), claimFor: this.stakeLock.claimFor }));
-      return { base, ok: p.status === 201, why: p.status === 201 ? null : entryWords(p.bytes) };
-    } catch (e) { return { base, ok: false, why: e.message }; }
+      return { base, ok: true, why: null };
+    } catch (e) { return { base, ok: false, why: String(e.message).replace(/^the node refused the entry: /, '') }; }
   }
 
   pumpPeers() {
@@ -29488,6 +29984,7 @@ class Client {
         } catch (e) { this.finalRelinkWhy = e.message; }
         this.finalRelinks = (this.finalRelinks || 0) + 1;
         if (this.witnessed(link.id) >= this.nodes.length) return 'receipted';
+        { const all = [this.base, ...this.peers].map((b) => this.markFeed(b)); if (all.some((f) => f.out) && all.every((f) => f.out || f.at === toHex(link.id))) return 'the rest will not take it'; }
         await new Promise((r) => { const t = setTimeout(r, FINAL_RELINK_EVERY_MS); if (t.unref) t.unref(); });
       }
     })().then((why) => { this.finalCatchUp = why; this.catchingUp = null; return why; });
@@ -29558,12 +30055,15 @@ class Client {
   async #relink(link = this.pendingLink) {
     let peers = this.peers;
     if (link.final) {
-      for (const b of this.peers) if (this.peerFeed(b).ticks < link.tick) await this.#feed(b);
+      await Promise.all([this.#homeAgain(), ...this.peers.filter((b) => this.peerFeed(b).ticks < link.tick).map((b) => this.#feed(b))]);
       peers = this.peers.filter((b) => this.peerFeed(b).ticks >= link.tick);
     }
-    const bases = [this.base, ...peers];
-    const answers = await Promise.all([
-      this.#sendHome(link.bytes), ...peers.map((b) => this.sendPeer(b, link.bytes, this.peerAnswerMs))]);
+    const mark = this.#keepMark(link.bytes);
+    const all = [this.base, ...peers];
+    const bases = all.filter((b) => this.#nextInLine(b, mark));
+    const behind = all.filter((b) => !bases.includes(b));
+    for (const b of behind) this.#feedMarks(b, mark);
+    const answers = await Promise.all(bases.map((b) => this.#sendMark(b, link.bytes)));
     const refused = [];
     const unreached = [];
     answers.forEach((a, i) => {
@@ -29571,11 +30071,172 @@ class Client {
         (a.startsWith(CLOSED) ? unreached : refused).push(`${bases[i]}: ${a}`);
         return;
       }
-      try { this.readReceipt(a, link.id); } catch (e) { refused.push(`${bases[i]}: ${e.message}`); }
+      try { this.readReceipt(a, link.id); this.#tookMark(bases[i], mark); } catch (e) { refused.push(`${bases[i]}: ${e.message}`); }
     });
+    this.#afterMarkAnswers(bases, answers, mark);
+    await this.#untilCarried(mark, all);
+    for (const b of behind) this.#saidBehind(b, mark, refused, unreached);
     const live = this.live(link.id);
+    if (live) this.#headTo(link.id);
     if (live && this.pendingLink && this.pendingLink.id === link.id) { this.pendingLink = null; this.marksRelinked++; }
+    else if (this.pendingLink === link && (link.onItsWay || link.unheard) && this.witnessed(link.id) === 0 && !this.#mayBeHeld(mark)
+      && (link.onItsWay || []).every((f) => !f.running && f.at !== mark.key && f.why && !f.why.startsWith(CLOSED))) this.pendingLink = null;
     return { live, refused, unreached, tick: link.tick, witnessed: this.witnessed(link.id) };
+  }
+
+  #keepMark(bytes) {
+    const c = decodeCheckpoint(splitSigned(bytes).body);
+    const id = checkpointId(c);
+    const key = toHex(id);
+    let m = this.marks.get(key);
+    if (!m) { m = { id, key, bytes, tick: c.tick, prev: toHex(c.previousHash), unheard: new Set() }; this.marks.set(key, m); }
+    return m;
+  }
+
+  markFeed(base) {
+    let f = this.markFeeds.get(base);
+    if (!f) { f = { base, at: toHex(NO_PREVIOUS), out: null, why: null, running: null, tip: null, strikes: 0, backoffMs: 0, askAgainAt: 0 }; this.markFeeds.set(base, f); }
+    return f;
+  }
+
+  #sendMark(base, bytes, n = 1) {
+    return base === this.base ? (n === 1 ? this.#sendHome(bytes) : this.#sendHome(bytes, this.batchAnswerMs * n)) : this.sendPeer(base, bytes, this.peerAnswerMs * n);
+  }
+
+  #heard(base, mark, a) {
+    if (unheard(a)) { mark.unheard.add(base); return; }
+    if (typeof a === 'string' && a.startsWith(CLOSED)) return;   // not asked: what is known of it stands
+    mark.unheard.delete(base);
+  }
+
+  #mayBeHeld(mark) { return mark.unheard.size > 0; }
+
+  #tookMark(base, mark) {
+    const f = this.markFeed(base);
+    const had = this.marks.get(f.at);
+    if (!had || had.tick < mark.tick) f.at = mark.key;
+    f.strikes = 0; f.backoffMs = 0; f.askAgainAt = 0; f.why = null;
+  }
+
+  #marksLacked(f, mark) {
+    const out = [];
+    for (let m = mark; m; m = this.marks.get(m.prev)) {
+      if (m.key === f.at) return out.reverse();
+      out.push(m);
+      if (m.prev === f.at) return out.reverse();
+    }
+    return null;
+  }
+
+  #nextInLine(base, mark) {
+    const f = this.markFeed(base);
+    if (f.out || f.running || this.now() < f.askAgainAt) return false;
+    const lacked = this.#marksLacked(f, mark);
+    return !lacked || lacked.length <= 1;
+  }
+
+  #inputsAt(base) {
+    if (base !== this.base) return this.peerFeed(base).ticks;
+    if (this.homeHolds > 0) return this.published[this.homeHolds - 1].through;
+    return this.published.length ? 0 : this.nextTick;
+  }
+
+  #feedMarks(base, mark) {
+    const f = this.markFeed(base);
+    if (f.out) return null;
+    f.tip = mark;
+    if (f.running) return f.running;
+    if (this.now() < f.askAgainAt) return null;
+    f.running = (async () => {
+      let took = false;
+      while (!f.out && !this.leftPage) {
+        const tip = f.tip;
+        if (f.at === tip.key) return;
+        let lacked = this.#marksLacked(f, tip);
+        if (!lacked) {
+          if (!(await this.#readMarkPlace(f))) { this.#askLater(f); return; }
+          lacked = this.#marksLacked(f, tip);
+          if (!lacked) { this.#neverAgain(f, tip, 'it holds a mark that is not in this chain'); return; }
+        }
+        const held = this.#inputsAt(base);
+        const ready = lacked.filter((m) => m.tick <= held).slice(0, took ? MARK_WINDOW : 1);
+        if (!ready.length) { f.why = `${CLOSED}it holds the inputs before tick ${held} only`; return; }
+        const asked = ready.map((m, i) => ({ m, said: this.#sendMark(base, m.bytes, i + 1) }));
+        let stop = null;
+        for (const { m, said } of asked) {
+          const a = await said;   // every answer is read, also the ones after a refusal: they are on the wire already (#feed)
+          this.#heard(base, m, a);
+          if (stop) continue;
+          try {
+            if (typeof a === 'string') stop = { m, a };
+            else { f.receipt = this.readReceipt(a, m.id); this.#tookMark(base, m); took = true; if (m.key !== tip.key) this.marksCaughtUp++; }
+          } catch (e) { stop = { m, a: `error ${e.message}` }; }
+        }
+        if (stop && !this.#markRefused(f, stop.m, stop.a)) return;
+      }
+    })().catch((e) => { f.why = `error ${e.message}`; this.#askLater(f); }).finally(() => { f.running = null; });
+    return f.running;
+  }
+
+  #markRefused(f, mark, answer) {
+    f.why = answer;
+    if (answer.startsWith(CLOSED)) return false;
+    if (MARK_NEVER.test(answer) && this.witnessed(mark.id) > 0) { this.#neverAgain(f, mark, answer); return false; }
+    if (!MARK_OFF_CHAIN.test(answer)) { if (++f.strikes > 1) this.#askLater(f); return false; }
+    f.at = undefined;                               // it stands elsewhere than this client thought: its own list says where
+    if (++f.strikes > 2) { this.#askLater(f); return false; }
+    return true;
+  }
+  #neverAgain(f, mark, why) { f.out = { tick: mark.tick, why }; f.why = why; this.marksOut++; }
+  #askLater(f) {
+    f.backoffMs = f.backoffMs ? MARK_BACKOFF_MAX_MS : ENTRY_BACKOFF_MS;   // short: the mark it lacks is too old for it after 25 s
+    f.askAgainAt = this.now() + f.backoffMs;
+  }
+
+  async #readMarkPlace(f) {
+    if (!this.where) return false;
+    try {
+      const r = await fetch(`${f.base}/checkpoints?round=${toHex(this.where.roundId)}&entry=${toHex(this.where.entryId)}`, { signal: AbortSignal.timeout(this.peerAnswerMs) });
+      if (!r.ok) { try { await r.body?.cancel(); } catch { /* gone */ } return false; }
+      const b = await bytesCapped(r, CHECKPOINTS_MAX_BYTES);
+      let newest = null;
+      for (let at = 0; at + SIGNED_CHECKPOINT_BYTES <= b.length; at += SIGNED_CHECKPOINT_BYTES) {
+        const m = decodeCheckpoint(splitSigned(b.subarray(at, at + SIGNED_CHECKPOINT_BYTES)).body);
+        if (toHex(m.roundId) === toHex(this.where.roundId) && toHex(m.entryId) === toHex(this.where.entryId) && (!newest || m.tick > newest.tick)) newest = m;
+      }
+      f.at = newest ? toHex(checkpointId(newest)) : toHex(NO_PREVIOUS);
+      return true;
+    } catch { return false; }
+  }
+
+  #afterMarkAnswers(bases, answers, mark) {
+    bases.forEach((b, i) => {
+      const a = answers[i];
+      this.#heard(b, mark, a);
+      if (typeof a !== 'string') return;
+      const f = this.markFeed(b);
+      f.why = a;
+      if (a.startsWith(CLOSED)) return;
+      if (MARK_NEVER.test(a) && this.witnessed(mark.id) > 0) this.#neverAgain(f, mark, a);
+      else if (MARK_OFF_CHAIN.test(a) && this.witnessed(mark.id) > 0) { f.at = undefined; f.strikes++; this.#feedMarks(b, mark); }
+    });
+  }
+
+  async #untilCarried(mark, bases) {
+    const until = Date.now() + this.peerAnswerMs;
+    while (!this.live(mark.id)) {
+      const running = bases.map((b) => this.markFeed(b)).filter((f) => f.running && f.at !== mark.key).map((f) => f.running);
+      const left = until - Date.now();
+      if (!running.length || left <= 0) return;
+      let t; await Promise.race([...running, new Promise((r) => { t = setTimeout(r, Math.min(left, 100)); })]); clearTimeout(t);
+    }
+  }
+
+  #saidBehind(base, mark, refused, unreached) {
+    const f = this.markFeed(base);
+    if (f.at === mark.key || f.out) return;
+    const why = f.running ? `${CLOSED}still taking the marks before it` : f.why || `${CLOSED}asked again later`;
+    (why.startsWith(CLOSED) ? unreached : refused).push(`${base}: ${why}`);
   }
 
   #wakeMarks() {
@@ -29589,10 +30250,16 @@ class Client {
 
   connect() {
     return new Promise((resolve, reject) => {
-      const sock = new WebSocket(`${this.base.replace(/^http/, 'ws')}/play`);
+      const base = this.base;
+      const sock = new WebSocket(`${base.replace(/^http/, 'ws')}/play`);
+      const moved = () => {
+        if (base === this.base || this.connectingSock !== sock) return false;
+        this.connect().then(resolve, reject);
+        return true;
+      };
       this.connectingSock = sock;
       sock.binaryType = 'arraybuffer';
-      sock.addEventListener('error', (e) => reject(new Error(e.message || 'socket error')));
+      sock.addEventListener('error', (e) => { if (!moved()) reject(new Error(e.message || 'socket error')); });
       sock.addEventListener('message', (e) => {
         if (typeof e.data !== 'string') {
           const bytes = new Uint8Array(e.data);
@@ -29618,24 +30285,53 @@ class Client {
         this.#bindSocket(sock, (m) => this.#sayOn(sock, m));   // kanban #3764, #3799: show the seat this socket is the player's
       });
 
-      sock.addEventListener('close', () => {
-        if (this.ended) return;                         // the run is over, not dropped
-        if (this.sock !== sock) return;                 // already replaced
-        this.sock = null;
-        const waiting = this.said;
-        this.said = [];
-        for (const w of waiting) w(`${CLOSED}the socket closed`);
-        this.drops++;
-        this.state = 'dropped';
-        if (this.onDrop) this.onDrop();
-      });
+      sock.addEventListener('close', () => { if (!moved()) this.#lost(sock, 'the socket closed'); });
     });
+  }
+
+  #lost(sock, why) {
+    if (this.ended) return;                         // the run is over, not dropped
+    if (this.sock !== sock) return;                 // already replaced
+    this.sock = null;
+    const waiting = this.said;
+    this.said = [];
+    for (const w of waiting) w(`${CLOSED}${why}`);
+    this.drops++;
+    this.state = 'dropped';
+    if (this.onDrop) this.onDrop();
+  }
+
+  #letGo() {
+    const sk = this.sock; if (!sk) return;
+    this.sock = null;
+    const waiting = this.said; this.said = [];
+    for (const w of waiting) w(`${CLOSED}the socket was given up`);
+    try { sk.close(); } catch { /* gone */ }
+  }
+
+  homeVanished() {
+    const sock = this.sock;
+    if (!sock || this.ended || !this.peers.length) return false;
+    this.#lost(sock, 'its seat vanished');
+    try { sock.close(); } catch { /* gone */ }
+    return true;
+  }
+
+  startWithoutHome() {
+    if (this.sock || this.ended || this.homeLater || !this.peers.length) return false;
+    this.homeLater = true;
+    const sk = this.connectingSock; this.connectingSock = null;
+    this.drops++; this.state = 'dropped';
+    try { if (sk) sk.close(); } catch { /* gone */ }
+    if (this.onDrop) this.onDrop();
+    return true;
   }
 
   async connectFirst({ untilMs = Infinity, attemptMs = 10000, now = () => Date.now() } = {}) {
     let backoff = 0;
     this.firstTries = 0;
     for (;;) {
+      if (this.homeLater) throw new Error('the run starts without its own seat');
       this.firstTries++;
       try {
         let timer = null;
@@ -29643,25 +30339,26 @@ class Client {
           return await Promise.race([this.connect(), new Promise((_, no) => { timer = setTimeout(() => no(new Error('socket did not open in ' + attemptMs + ' ms')), attemptMs); })]);
         } finally { clearTimeout(timer); }
       } catch (e) {
+        if (this.homeLater) throw e;   // startWithoutHome took over: the socket now being tried is reconnect's
         this.error = String(e.message || e);
-        if (this.sock) { const sk = this.sock; this.sock = null; try { sk.close(); } catch { /* gone */ } }
+        this.#letGo();
         if (this.connectingSock) { const sk = this.connectingSock; this.connectingSock = null; try { sk.close(); } catch { /* gone */ } }
         backoff = backoff ? Math.min(backoff * 2, 8000) : 1000;
-        if (this.ended || now() + backoff >= untilMs) throw new Error(`${this.error} (${this.firstTries} tries)`);
+        if (this.ended || this.leftPage || now() + backoff >= untilMs) throw new Error(`${this.error} (${this.firstTries} tries)`);
         await this.sleep(backoff);
       }
     }
   }
 
   reconnect(where = this.where) {
-    if (this.ended) return null;
+    if (this.ended || this.gone) return null;
     if (this.reconnecting) return this.reconnecting;
     if (!where) throw new Error('no round to reconnect to: setRound was never called');
 
     this.tries = 0;
     this.backoff = 0;
     this.reconnecting = (async () => {
-      while (!this.ended) {
+      while (!this.ended && !this.gone) {
         this.tries++;
         try {
           await this.connect();
@@ -29678,13 +30375,13 @@ class Client {
           this.resumedAt = r.nextTick;
           this.backoff = 0;
           this.state = 'ready';
-          try { if (this.homeHolds < this.published.length) await this.#homeCatchUp(); } catch { /* the next batch asks again */ }
+          this.#homeCatchUp().catch(() => { /* the next batch asks again */ });
           return r;
         } catch (e) {
           this.resuming = false;
           this.error = String(e.message || e);
           this.state = this.ended ? 'ended' : 'dropped';
-          if (this.sock) { const sk = this.sock; this.sock = null; try { sk.close(); } catch { /* gone */ } }
+          this.#letGo();
           this.backoff = this.backoff ? Math.min(this.backoff * 2, 8000) : 1000;
           await this.sleep(this.backoff);
         }
@@ -29709,15 +30406,20 @@ class Client {
   }
 
   send(message) {
-    if (!this.sock || this.sock.readyState !== 1)
+    if (this.gone || !this.sock || this.sock.readyState !== 1)
       return Promise.resolve('error there is no socket');
     return new Promise((r) => { this.said.push(r); this.sock.send(message); });
   }
 
   #homeDown() { return !this.sock || this.sock.readyState !== 1; }
 
-  async #sendHome(message) {
-    const a = await this.#sendWithin(message, this.batchAnswerMs);
+  async #within(work, ms) {
+    let timer; const late = new Promise((ok) => { timer = setTimeout(ok, ms); });
+    try { await Promise.race([Promise.resolve(work).catch(() => false), late]); } finally { clearTimeout(timer); }
+  }
+
+  async #sendHome(message, within = this.batchAnswerMs) {
+    const a = await this.#sendWithin(message, within);
     return a === 'error there is no socket' && this.#homeDown() ? `${CLOSED}there is no socket to this client's own node` : a;
   }
 
@@ -29740,26 +30442,44 @@ class Client {
       roundId, entryId, tick, previousHash: this.head, inputChainHash,
     }, this.sign);
     const to = final ? this.peers.filter((b) => this.peerFeed(b).ticks >= tick) : this.peers;
-    const [answer, ...theirs] = await Promise.all([
-      this.#sendHome(built.bytes), ...to.map((b) => this.sendPeer(b, built.bytes, this.peerAnswerMs))]);
+    const kept = this.#keepMark(built.bytes);
+    this.#lastMarkInTab(entryId, built.bytes);
+    this.#dropBatchesHeld();
+    const all = [this.base, ...to];
+    const direct = all.filter((b) => this.#nextInLine(b, kept));
+    const behind = all.filter((b) => !direct.includes(b));
+    for (const b of behind) this.#feedMarks(b, kept);
+    const answers = await Promise.all(direct.map((b) => this.#sendMark(b, built.bytes)));
+    const homeAsked = direct[0] === this.base;
+    const answer = homeAsked ? answers[0] : `${CLOSED}this client's own node is still taking the marks before it`;
+    const peersAsked = homeAsked ? direct.slice(1) : direct;
+    const theirs = homeAsked ? answers.slice(1) : answers;
     const refused = [];
     const unreached = [];
-    to.forEach((base, i) => {
+    peersAsked.forEach((base, i) => {
       const a = theirs[i];
       if (typeof a === 'string') { (a.startsWith(CLOSED) ? unreached : refused).push(`${base}: ${a}`); return; }
-      try { this.readReceipt(a, built.id); } catch (e) { refused.push(`${base}: ${e.message}`); }
+      try { this.readReceipt(a, built.id); this.#tookMark(base, kept); } catch (e) { refused.push(`${base}: ${e.message}`); }
     });
     let receipt = null;
-    if (typeof answer === 'string')
+    if (!homeAsked) { /* read below, with the others that were behind */ }
+    else if (typeof answer === 'string')
       (answer.startsWith(CLOSED) ? unreached : refused).unshift(`${this.base}: ${answer}`);
     else {
-      try { receipt = this.readReceipt(answer, built.id); } catch (e) { refused.unshift(`${this.base}: ${e.message}`); }
+      try { receipt = this.readReceipt(answer, built.id); this.#tookMark(this.base, kept); } catch (e) { refused.unshift(`${this.base}: ${e.message}`); }
     }
+    this.#afterMarkAnswers(direct, answers, kept);
+    await this.#untilCarried(kept, all);
+    for (const b of behind) this.#saidBehind(b, kept, refused, unreached);
+    if (!homeAsked && this.markFeed(this.base).at === kept.key) receipt = this.markFeed(this.base).receipt || null;
     const live = this.live(built.id);
+    const onItsWay = all.map((b) => this.markFeed(b)).filter((f) => f.running && f.tip === kept);
 
-    if (live) this.pendingLink = null;
+    if (live) { this.#headTo(built.id); this.pendingLink = null; }
     else if (this.witnessed(built.id) > 0) this.pendingLink = { id: built.id, bytes: built.bytes, tick, final };
-    if (final && this.witnessed(built.id) > 0) {
+    else if (onItsWay.length) this.pendingLink = { id: built.id, bytes: built.bytes, tick, final, onItsWay };
+    else if (this.#mayBeHeld(kept)) this.pendingLink = { id: built.id, bytes: built.bytes, tick, final, unheard: true };
+    if (final && (this.witnessed(built.id) > 0 || onItsWay.length || kept.unheard.size || unreached.length || to.length < this.peers.length)) {
       this.finalLink = { id: built.id, bytes: built.bytes, tick, final: true };
       if (this.witnessed(built.id) < this.nodes.length) this.#catchUpFinal();
     }
@@ -29770,11 +30490,14 @@ class Client {
     const mark = await markHashed(this.core.hash(st), {
       roundId, entryId, tick, previousHash: this.head, inputChainHash,
     }, this.sign);
+    const kept = this.#keepMark(mark.bytes);
     const answer = await this.send(mark.bytes);
 
     if (typeof answer === 'string') return { ...mark, answer, receipt: null };
 
-    return { ...mark, answer: 'receipted', receipt: this.readReceipt(answer, mark.id) };
+    const receipt = this.readReceipt(answer, mark.id);
+    this.#tookMark(this.base, kept);
+    return { ...mark, answer: 'receipted', receipt };
   }
 
   readReceipt(bytes, markId) {
@@ -29796,8 +30519,14 @@ class Client {
         `the receipt from ${toHex(r.nodePubkey)} does not verify under its own key`);
 
     this.witness(r);
-    if (this.live(markId)) this.head = markId;
+    const m = this.marks.get(toHex(markId)), h = this.marks.get(toHex(this.head));
+    if (this.live(markId) && !(m && h && m.tick < h.tick)) this.head = markId;
     return r;
+  }
+
+  #headTo(id) {
+    const m = this.marks.get(toHex(id)), h = this.marks.get(toHex(this.head));
+    if (!(m && h && m.tick < h.tick)) this.head = id;
   }
 
   witness(r) {
@@ -29822,7 +30551,7 @@ class Client {
 
   async recoverReceipts({ roundId, entryId }, base = this.base, { marks = null } = {}) {
     const known = marks instanceof Set ? marks : null;
-    const r = await readWithOneRetry(fetch,
+    const r = await this.#get(
       `${base}/receipts?round=${toHex(roundId)}&entry=${toHex(entryId)}`);
     if (!r.ok) throw new Error(`the node refused the receipts: ${(await reasonUpTo(r)).trim()}`);   // kanban #4017: read to a bound
     let bytes;
@@ -29869,6 +30598,7 @@ class Client {
       ...(attests.length ? { attests } : {}),
     };
     const bytes = await signBatch(b, this.sign);
+    this.#keepBatchInTab(b, bytes);
     return this.#batchFrame(b, bytes);
   }
 
@@ -29876,13 +30606,17 @@ class Client {
     const { roundId, entryId, ticks } = b;
     this.signedFrames.set(toHex(batchId(b)), bytes);
     const resuming = !!(this.resuming && this.peers.length);
-    const behind = resuming ? RESUMING_ANSWER : await this.#homeCatchUp();
+    const aside = !resuming && this.peers.length > 0 && this.published.length - this.homeHolds > 1;
+    if (aside) this.#homeCatchUp().catch(() => { /* the next batch asks again */ });
+    const behind = resuming ? RESUMING_ANSWER : aside ? this.homeRefusedWhy || BEHIND_ANSWER : await this.#homeCatchUp();
+    const homeGone = this.#homeDown();
     const answer = behind !== null ? behind : await this.#sendWithin(bytes, this.batchAnswerMs);
 
     if (typeof answer !== 'string' || !/^[0-9]+$/.test(answer)) {
-      if ((typeof answer !== 'string' || !answer.startsWith(CLOSED))
-          && this.peers.length && (resuming || await this.#homeForged(roundId, entryId), true)
-          && await this.#carriedByPeers(bytes, b.firstTick + ticks.length)) {
+      const carried = (typeof answer !== 'string' || !answer.startsWith(CLOSED))
+          && this.peers.length && (resuming || aside || this.#homeDown() || (this.#homeForged(roundId, entryId).catch(() => {}), true))
+          && await this.#carriedByPeers(bytes, b.firstTick + ticks.length);
+      if (carried === true) {
         this.batchHead = batchId(b);
         this.nextTick = b.firstTick + ticks.length;
         this.inputHeads.push({ through: this.nextTick, id: this.batchHead });
@@ -29892,7 +30626,12 @@ class Client {
         this.#wakeMarks();
         return { batch: b, bytes, answer: why, accepted: ticks.length, homeRefused: why };
       }
-      return { batch: b, bytes, answer };
+      if (this.peers.length && (resuming || aside || homeGone || unheard(answer))) {
+        const word = this.peers.map((base) => this.peerFeed(base).why).find((w) => w && !w.startsWith(CLOSED));
+        this.nobodyReached = !word;
+        return { batch: b, bytes, answer: carried || word || `${CLOSED}no seat of the round was reached` };
+      }
+      return { batch: b, bytes, answer: carried || answer };
     }
     this.batchHead = batchId(b);
     this.nextTick = b.firstTick + ticks.length;
@@ -29906,13 +30645,104 @@ class Client {
   }
 
   async #homeCatchUp() {
-    while (this.homeHolds < this.published.length) {
-      const a = await this.#sendWithin(this.published[this.homeHolds].bytes, this.batchAnswerMs);
-      if (typeof a !== 'string' || !/^[0-9]+$/.test(a)) return a;
-      this.homeHolds++;
-      this.homeCaughtUp++;
+    if (!this.homeFeeding) this.homeFeeding = this.#feedHome().finally(() => { this.homeFeeding = null; });
+    return this.homeFeeding;
+  }
+
+  async #fromPeer(base, work, none = undefined) {
+    const read = work.catch(() => none);
+    if (this.reloading) return !this.ahead || this.ahead.answered.has(base) ? read : Promise.race([read, this.ahead.limit.then(() => none)]);
+    let timer; try { return await Promise.race([read, new Promise((ok) => { timer = setTimeout(() => ok(none), this.peerAnswerMs); })]); } finally { clearTimeout(timer); }
+  }
+
+  #askAllAtOnce({ roundId, entryId }) {
+    const q = `round=${toHex(roundId)}&entry=${toHex(entryId)}`, start = Date.now(), need = Math.min(RECEIPTS_FOR_LIVE, this.peers.length + 1);
+    let pass; const ahead = { reads: new Map(), answered: new Set(), limit: new Promise((ok) => { pass = ok; }) };
+    for (const base of this.peers) {
+      const reads = [[`${base}/transcript?${q}`, (u) => this.readInputs(u, roundId, entryId)], [`${base}/receipts?${q}`], [`${base}/checkpoints?${q}`]].map(([u, ask = (x) => readWithOneRetry(fetch, x)]) => {
+        const r = ask(u); r.catch(() => { /* read where it is used */ }); ahead.reads.set(u, r); return r;
+      });
+      Promise.all(reads).then(() => {
+        ahead.answered.add(base);
+        if (ahead.answered.size + 1 === need) setTimeout(pass, Math.max(0, this.peerAnswerMs - (Date.now() - start)));   // + 1: the home seat, which the resume itself reads
+      }, () => { /* it refuses connections: known at once, nothing to wait for */ });
     }
-    return null;
+    this.ahead = ahead;
+  }
+
+  #get(url, ask = (u) => readWithOneRetry(fetch, u)) {
+    const r = this.ahead && this.ahead.reads.get(url);
+    if (r) { this.ahead.reads.delete(url); return r; }
+    return ask(url);
+  }
+
+  #lastMarkInTab(entryId, bytes = null) {
+    const slot = `arena.mark.${toHex(entryId)}`, tab = globalThis.sessionStorage;
+    if (!bytes) { try { return fromHex(tab.getItem(slot) || ''); } catch { return null; } }
+    for (;;) {
+      try { tab.setItem(slot, toHex(bytes)); return null; } catch { /* full */ }
+      try {
+        const old = this.#batchNotes(entryId).sort((x, y) => x.tick - y.tick)[0];
+        if (!old) return null;
+        tab.removeItem(old.key);
+      } catch { return null; }
+    }
+  }
+  #batchNotes(entryId) {
+    const tab = globalThis.sessionStorage, slot = `arena.batch.${toHex(entryId)}.`, out = [];
+    for (let i = 0; i < tab.length; i++) { const key = tab.key(i); if (key.startsWith(slot)) out.push({ key, tick: Number(key.slice(slot.length)) }); }
+    return out;
+  }
+  #keepBatchInTab(b, bytes) {
+    try { globalThis.sessionStorage.setItem(`arena.batch.${toHex(b.entryId)}.${b.firstTick}`, toHex(bytes)); } catch { /* no tab storage */ }
+  }
+  #dropBatchesHeld() {
+    const held = [this.homeHolds, ...this.peers.map((base) => this.peerFeed(base).next)].sort((x, y) => y - x)[Math.min(RECEIPTS_FOR_LIVE, this.peers.length + 1) - 1];
+    for (; this.tabDropped < held; this.tabDropped++) {
+      try { globalThis.sessionStorage.removeItem(`arena.batch.${toHex(this.where.entryId)}.${splitSignedBatch(this.published[this.tabDropped].bytes).batch.firstTick}`); } catch { return; }
+    }
+  }
+  async #batchesInTab(entry, roundId, entryId, t) {
+    const left = new Map(); let notes = [];
+    try { notes = this.#batchNotes(entryId); } catch { return []; }
+    for (const { key } of notes) {
+      try {
+        const bytes = fromHex(globalThis.sessionStorage.getItem(key)), { batch: b, id, signature } = splitSignedBatch(bytes);
+        if (toHex(b.roundId) !== toHex(roundId) || toHex(b.entryId) !== toHex(entryId) || !(await this.verifySession(signature, id, entry.sessionPubkey))) continue;
+        left.set(toHex(b.previousHash), { b, bytes });
+      } catch { /* damaged */ }
+    }
+    const out = []; let head = t.batches.length ? batchId(t.batches.at(-1)) : GENESIS, next = t.batches.length ? batchTicks(t.batches.at(-1)).at(-1) + 1 : entry.joinTick;
+    for (let one; (one = left.get(toHex(head))); head = batchId(one.b), next = batchTicks(one.b).at(-1) + 1) { left.delete(toHex(head)); out.push(one); }
+    if ([...left.values()].some((x) => x.b.firstTick > next)) throw Object.assign(new Error('a node that is away holds a part of your run no other node has, and a second one in its place would not count: load this page again when it is back'), { gap: true });
+    return out;
+  }
+
+  async #homeAgain() {
+    if (this.leftPage || this.ending === 'VOID' || !this.peers.length) return;
+    if (this.#homeDown()) {
+      if (this.reconnecting) return;
+      this.#letGo();
+      await this.#within(this.connect(), this.peerAnswerMs);
+    }
+    if (!this.#homeDown()) await this.#homeCatchUp().catch(() => { /* asked again in a second */ });
+  }
+
+  async #feedHome() {
+    for (let took = false; ;) {
+      const from = this.homeHolds, till = this.carrying === null ? this.published.length : this.carrying;
+      if (from >= till) return null;
+      const asked = this.published.slice(from, Math.min(till, from + (took ? HOME_WINDOW : 1))).map((one, i) => this.#sendWithin(one.bytes, this.batchAnswerMs * (i + 1)));
+      let no = null, at = from;
+      for (const said of asked) {
+        const a = await said;   // every answer is read, also the ones after a refusal: they are on the wire already (#feed)
+        if (no !== null) continue;
+        if (typeof a !== 'string' || !/^[0-9]+$/.test(a)) { no = a; continue; }
+        if (this.homeHolds === at) { this.homeHolds++; this.homeCaughtUp++; }
+        at++; took = true;
+      }
+      if (no !== null) return no;
+    }
   }
 
   async #homeForged(roundId, entryId) {
@@ -29931,13 +30761,19 @@ class Client {
   async #carriedByPeers(bytes, through) {
     const at = this.published.length;
     this.published.push({ bytes, through });
-    this.pumpPeers();
-    await this.awaitPeers();
+    this.carrying = at;
+    try {
+      this.pumpPeers();
+      let all = false; const every = this.awaitPeers().finally(() => { all = true; });
+      while (!all && !this.peers.some((base) => this.peerFeed(base).next > at)) await this.#within(every, 25);
+      if (!all) await this.#within(every, PEERS_MORE_MS);
+    } finally { this.carrying = null; }
     const took = this.peers.filter((base) => this.peerFeed(base).next > at).length;
     if (took >= 1) return true;
     this.published.splice(at, 1);
     for (const base of this.peers) { const f = this.peerFeed(base); if (f.next > at) f.next = at; }
-    return false;
+    const waits = this.peers.map((base) => this.peerFeed(base)).find((f) => f.next === 0 && String(f.why).startsWith(`error ${STAKE_NOT_SEEN}`));
+    return waits ? waits.why : false;
   }
 
   async payDonation(entry, set, { round, connection, curve, fetcher = (u) => fetch(u), log, random, storage, payWith = null, ...options } = {}) {
@@ -30119,7 +30955,15 @@ class Client {
     return round;
   }
 
+  async #settled() {
+    do {
+      this.counting = true;
+      if (this.publishing) { try { await this.publishing; } catch { /* its words are back in the hold */ } }
+    } while (this.publishing);
+  }
+
   async resume({ roundId, entryId }) {
+    this.counting = false;   // one that failed half way holds nothing back
     if (this.ended)
       throw new Error(
         `this run ended ${this.ending}: ${this.endingReason} - a socket coming `
@@ -30157,7 +31001,7 @@ class Client {
         && toHex(batchId(t.batches[same])) === toHex(splitSignedBatch(this.published[same].bytes).id)) same++;
       this.homeHolds = Math.min(this.homeHolds, same);
       const { adopted, receipts, headWithheld } = await this.carriedHead({ roundId, entryId });
-      if (adopted) this.head = adopted;
+      if (adopted) this.#headTo(adopted);
       const kept = headWithheld ? this.head : adopted;
       return { ticks: ok.ticks, batches: t.batches.length, nextTick: this.nextTick, batchHead: this.batchHead, head: this.head, receipts,
         homeFault: this.homeFault, live: kept !== null, witnessed: kept ? this.witnessed(kept) : 0, transcript: t };
@@ -30165,21 +31009,24 @@ class Client {
     const carried = this.#notBehindPublished(t);
     if (carried === 'homeFault') {
       const { adopted, receipts, headWithheld } = await this.carriedHead({ roundId, entryId });
-      if (adopted) this.head = adopted;
+      if (adopted) this.#headTo(adopted);
       const kept = headWithheld ? this.head : adopted;
       return { ticks: ok.ticks, batches: t.batches.length, nextTick: this.nextTick, batchHead: this.batchHead, head: this.head, receipts,
         homeFault: this.homeFault, live: kept !== null, witnessed: kept ? this.witnessed(kept) : 0, transcript: t };
     }
     let homeCount = null;
     let carried2 = carried;
+    if (carried) await this.#settled();
     if (!carried) {
       const publishedAt = this.published.length;
       let longer = await this.#notBehindPeers(t, entry, roundId, entryId);
+      await this.#settled();
       if (this.published.length !== publishedAt) {
         carried2 = this.#notBehindPublished(t);
         if (carried2 === 'homeFault') {
+          this.counting = false;
           const { adopted, receipts, headWithheld } = await this.carriedHead({ roundId, entryId });
-          if (adopted) this.head = adopted;
+          if (adopted) this.#headTo(adopted);
           const kept = headWithheld ? this.head : adopted;
           return { ticks: ok.ticks, batches: t.batches.length, nextTick: this.nextTick, batchHead: this.batchHead, head: this.head, receipts,
             homeFault: this.homeFault, live: kept !== null, witnessed: kept ? this.witnessed(kept) : 0, transcript: t };
@@ -30189,6 +31036,10 @@ class Client {
       if (longer) { homeCount = t.batches.length; t = longer.t; frames = longer.frames; }
     }
 
+    if (this.reloading) {
+      const own = await this.#batchesInTab(entry, roundId, entryId, t);
+      if (own.length) { homeCount ??= t.batches.length; t = { ...t, batches: [...t.batches, ...own.map((x) => x.b)] }; frames = [...frames, ...own.map((x) => x.bytes)]; for (const x of own) this.signedFrames.set(toHex(batchId(x.b)), x.bytes); }
+    }
     const before = this.nextTick;
     const last = t.batches[t.batches.length - 1];
     if (!carried2) {
@@ -30214,9 +31065,11 @@ class Client {
     this.homeHolds = homeCount === null ? t.batches.length : homeCount;
 
     this.offered = this.nextTick + this.hold.length;
+    this.counting = false;
+    if (this.peers.length) this.#homeCatchUp().catch(() => { /* the next batch asks again */ });
 
     const { adopted, receipts, headWithheld } = await this.carriedHead({ roundId, entryId });
-    if (adopted) this.head = adopted;
+    if (adopted) this.#headTo(adopted);
     const kept = headWithheld ? this.head : adopted;
 
     return { ticks: ok.ticks, batches: t.batches.length, nextTick: this.nextTick,
@@ -30285,10 +31138,10 @@ class Client {
 
   async #notBehindPeers(t, entry, roundId, entryId) {
     const n = t.batches.length;
-    const shown = await Promise.all((this.peers || []).map(async (base) => {
+    const shown = await Promise.all((this.peers || []).map((base) => this.#fromPeer(base, (async () => {
       try {
         const q = `round=${toHex(roundId)}&entry=${toHex(entryId)}`;
-        const r = await this.readInputs(`${base}/transcript?${q}`, roundId, entryId);
+        const r = await this.#get(`${base}/transcript?${q}`, (u) => this.readInputs(u, roundId, entryId));
         if (!r.ok) return null;
         const pt = decodeTranscript(await bytesCapped(r, TRANSCRIPT_MAX_BYTES));   // kanban #2720: bounded
         if (pt.batches.length <= n || toHex(pt.roundId) !== toHex(roundId) || toHex(pt.entryId) !== toHex(entryId)) return null;
@@ -30313,8 +31166,8 @@ class Client {
         }
         return { base, batches: pt.batches.length, t: pt, frames };
       } catch { return null; }
-    }));
-    const adoptable = shown.find((x) => x && x.frames);
+    })(), null)));
+    const adoptable = shown.filter((x) => x && x.frames).sort((x, y) => y.batches - x.batches)[0];   // the longest: a shorter one would be gone on from twice (kanban #6126)
     if (adoptable) {
       for (let i = 0; i < adoptable.t.batches.length; i++) this.signedFrames.set(toHex(batchId(adoptable.t.batches[i])), adoptable.frames[i]);
       return adoptable;
@@ -30360,7 +31213,11 @@ class Client {
     }
     const marks = await this.recoverReceipts({ roundId, entryId }, this.base, { marks: wanted });
     const fromPeers = await Promise.all((this.peers || []).map((base) =>
-      this.recoverReceipts({ roundId, entryId }, base, { marks: wanted }).catch(() => [])));
+      this.#fromPeer(base, this.recoverReceipts({ roundId, entryId }, base, { marks: wanted }), [])));
+    [marks, ...fromPeers].forEach((had, i) => {
+      const f = this.markFeed(i ? this.peers[i - 1] : this.base);
+      for (const { receipt } of had) { const m = this.marks.get(toHex(receipt.checkpointId)), at = this.marks.get(f.at); if (m && (!at || at.tick < m.tick)) f.at = m.key; }
+    });
     for (const more of fromPeers) marks.push(...more);
 
     const listed = [];
@@ -30389,12 +31246,14 @@ class Client {
       let entry = null;
       try { entry = await this.entryFor(entryId); } catch { entry = null; }
       const withheld = new Set();   // signed marks a peer lists and the home list leaves out
+      const places = new Map();   // base -> the newest mark its list holds (kanban #6074): where that seat's feed goes on from
       const readList = async (base, home) => {
-        const r = await readWithOneRetry(fetch, `${base}/checkpoints?round=${toHex(roundId)}&entry=${toHex(entryId)}`);
+        const r = await this.#get(`${base}/checkpoints?round=${toHex(roundId)}&entry=${toHex(entryId)}`);
         if (!r.ok) { try { await r.body?.cancel(); } catch { /* gone */ } return; }
         const b = await bytesCapped(r, CHECKPOINTS_MAX_BYTES);   // kanban #2720: bounded
         if (b.length % SIGNED_CHECKPOINT_BYTES !== 0) return;
         const seen = new Set();   // kanban #2720: a copy of a record already read costs no check
+        let newestHere = null;
         for (let at = 0, n = 0; at < b.length; at += SIGNED_CHECKPOINT_BYTES, n += 1) {
           if (n > 0 && n % 64 === 0) await new Promise((ok) => setTimeout(ok, 0));
           const rec = b.subarray(at, at + SIGNED_CHECKPOINT_BYTES);
@@ -30408,19 +31267,39 @@ class Client {
           if (!entry || !(await this.verifySession(signature, id, entry.sessionPubkey))) continue;   // not this player's
           ticks.set(toHex(id), m.tick);
           if (!signedOf.has(toHex(id))) signedOf.set(toHex(id), b.slice(at, at + SIGNED_CHECKPOINT_BYTES));
+          const kept = this.#keepMark(signedOf.get(toHex(id)));
+          if (!newestHere || kept.tick > newestHere.tick) newestHere = kept;
           if (!home && !listed.has(toHex(id))) withheld.add(toHex(id));
         }
+        places.set(base, newestHere);
       };
       await readList(this.base, true).catch(() => {});
-      await Promise.all((this.peers || []).map((base) => readList(base, false).catch(() => {})));
+      await Promise.all((this.peers || []).map((base) => this.#fromPeer(base, readList(base, false))));
+      for (const base of [this.base, ...(this.peers || [])]) {
+        const f = this.markFeed(base), has = places.get(base), at = this.marks.get(f.at);
+        if (has) { if (!at || at.tick < has.tick) f.at = has.key; } else if (!places.has(base) && !at && this.marks.size) f.at = undefined;
+      }
       const at = (id) => ticks.get(id) ?? -1;
       let newest = null;
       const heldNotLive = headHex !== toHex(NO_PREVIOUS);
       if (withheld.size || this.reloading || heldNotLive) for (const [id, tick] of ticks) if (tick !== null && (newest === null || tick > at(newest))) newest = id;
+      if (!this.reloading && (toHex(this.head) !== headHex || (this.pendingLink && (newest === null || this.pendingLink.tick > at(newest))))) return { adopted: null, receipts: marks.length, headWithheld: true };
       const now = adopted ? toHex(adopted) : null;
       if (newest !== null && newest !== now && at(newest) > (now ? at(now) : -1)) adopted = fromHex(newest);
       if (adopted && !this.live(adopted) && signedOf.has(toHex(adopted)))
         this.pendingLink = { id: adopted, bytes: signedOf.get(toHex(adopted)), tick: at(toHex(adopted)), final: false };
+      if (this.reloading) {
+        const bytes = this.#lastMarkInTab(entryId);
+        if (bytes && bytes.length === SIGNED_CHECKPOINT_BYTES) {
+          let c = null; try { const { body, signature } = splitSigned(bytes); c = decodeCheckpoint(body); if (!entry || !(await this.verifySession(signature, checkpointId(c), entry.sessionPubkey))) c = null; } catch { c = null; }   // damaged, or not this player's
+          if (c && toHex(c.roundId) === toHex(roundId) && toHex(c.entryId) === toHex(entryId) && !ticks.has(toHex(checkpointId(c))) && [...ticks.values()].every((t) => t === null || t < c.tick)) {
+            const own = this.#keepMark(bytes);
+            for (const base of [this.base, ...(this.peers || [])]) own.unheard.add(base);
+            this.pendingLink = { id: own.id, bytes, tick: own.tick, final: false, unheard: true };
+            adopted = c.previousHash;
+          }
+        }
+      }
     }
     return { adopted, receipts: marks.length };
   }
@@ -30430,11 +31309,21 @@ class Client {
     const where = this.where;
     this.where = null;
     this.reloading = true;   // carriedHead: a reload never falls behind the newest signed mark (feedback #033)
-    try { return await this.resume(where); } finally { this.where = where; this.reloading = false; }
+    const until = Date.now() + GAP_WAIT_MS;
+    try {
+      for (;;) {
+        this.#askAllAtOnce(where);
+        try { return await this.resume(where); } catch (e) {
+          if (!(e && e.gap) || this.ended || this.leftPage || Date.now() >= until) throw e;
+          if (this.onWait) this.onWait(e.message);
+          await this.sleep(1500);
+        }
+      }
+    } finally { this.where = where; this.reloading = false; this.ahead = null; }
   }
 
   setRound({ roundId, entryId, blockTicks }) {
-    if (this.signedEntry !== toHex(entryId)) { this.signedFrames = new Map(); this.signedEntry = toHex(entryId); }
+    if (this.signedEntry !== toHex(entryId)) { this.signedFrames = new Map(); this.marks = new Map(); this.markFeeds = new Map(); this.signedEntry = toHex(entryId); }
     this.nodeFault = null;
     this.homeFault = null;
     this.where = { roundId, entryId };
@@ -30477,6 +31366,7 @@ class Client {
     this.pendingLink = null;
     this.marksRelinked = 0;
     this.marksHeadRecovered = 0;
+    this.marksCaughtUp = 0;
     this.publishing = null;
     this.marking = null;
     this.offered = joinTick;
@@ -30503,14 +31393,18 @@ class Client {
     this.finishWhy = why;
     this.finishing = (async () => {
       const deadline = Date.now() + FINISH_WAIT_MS;
-      while (!this.ended && (this.hold.length || this.publishing) && Date.now() < deadline) {
+      const cutUntil = Date.now() + FINISH_CUT_MS;
+      while (!this.ended && (this.hold.length || this.publishing) && Date.now() < (this.nobodyReached ? cutUntil : deadline)) {
         const p = this.drain();
         if (p && p.then) { try { await p; } catch { /* the drain names its own fault */ } }
         else await new Promise((r) => setTimeout(r, 25));
+        if (this.nobodyReached) await new Promise((r) => setTimeout(r, 100));
       }
       await this.awaitPublishes();
       let mark = null;
-      if (!this.ended && stateHash) { try { mark = await this.markNow(stateHash, tick, null, { final: true }); } catch { mark = null; } }
+      const pump = setInterval(() => { if (this.hold.length && !this.publishing) { const p = this.drain(); if (p && p.catch) p.catch(() => {}); } }, 100);
+      try { if (!this.ended && stateHash) mark = await this.markNow(stateHash, tick, null, { final: true }); } catch { mark = null; } finally { clearInterval(pump); }
+      if (!this.ended && mark && mark.skippedForLink) this.#finalAfterLink(stateHash, tick, this.where);
       const unsent = this.hold.length;
       if (!this.ended) {
         this.ended = true;
@@ -30523,6 +31417,27 @@ class Client {
     })();
     return this.finishing;
   }
+
+  async #finalAfterLink(stateHash, tick, where) {
+    for (;;) {
+      await new Promise((r) => { const t = setTimeout(r, FINAL_RELINK_EVERY_MS); if (t.unref) t.unref(); });
+      const link = this.pendingLink;
+      if (this.leftPage || this.finalLink) return;
+      if ([this.base, ...this.peers].filter((b) => !this.markFeed(b).out).length < receiptsForLive({ gameVerifySlots: this.gameVerifySlots, nodes: this.nodes })) return;
+      try {
+        if (await this.#combined()) return;
+        if (link && !this.live(link.id)) await this.#homeAgain();   // it may be the fifth (kanban #6126)
+        if (link && !this.live(link.id) && !(await this.#relink(link)).live && this.pendingLink) continue;
+        if (link && this.live(link.id)) this.#headTo(link.id);
+        this.pendingLink = null;
+        if (this.leftPage) return;
+        await this.mark(stateHash, { roundId: where.roundId, entryId: where.entryId, tick, inputChainHash: this.#inputHeadThrough(tick), final: true });
+        return;
+      } catch (e) { this.finalRelinkWhy = e.message; }
+    }
+  }
+
+  finalMarkSeats() { return this.finalLink ? this.witnessed(this.finalLink.id) : 0; }
 
   get over() { return this.ended || !!this.finishing; }
 
@@ -30601,6 +31516,7 @@ class Client {
     if (this.ended || this.publishing || !this.hold.length || !this.where) return this.publishing;
     this.drainOwed = false;
     if (this.recovering) return this.recovering;
+    if (this.counting) return null;   // `resume` counts: the next slot sends (kanban #6074)
     const homeDown = !this.sock || this.sock.readyState !== 1;
     const resumeFree = this.resuming && this.peers.length && this.published.length;
     if (this.reconnecting && (!homeDown || !this.peers.length) && !resumeFree) return this.reconnecting;
@@ -30646,6 +31562,7 @@ class Client {
       this.unanswered = null;
       if (r.accepted) {
         this.batchesSent++;
+        this.nobodyReached = false;
         this.refusedWhy = null;
         this.resynced = false;
       } else {
@@ -30670,7 +31587,7 @@ class Client {
         }
       }
       this.publishing = null;
-      if ((this.inputWaiters.length || (this.drainOwed && r.accepted)) && this.hold.length) {
+      if (((this.inputWaiters.length && !this.nobodyReached) || (this.drainOwed && r.accepted)) && this.hold.length) {
         const d = this.drain();
         if (d && d.catch) d.catch(() => {});
       }
@@ -30701,6 +31618,7 @@ class Client {
       .then(() => { this.recovering = null; })
       .catch((e) => {
         this.recovering = null;
+        if (this.peers.length && (notReached(e) || this.#homeDown())) { this.resynced = false; return; }
         this.endRun(`the node refuses this run's inputs at tick ${this.nextTick}: `
           + `${this.refusedWhy} - and it would not say where the run is: ${e.message}`);
       });
@@ -30743,6 +31661,7 @@ class Client {
     }
     this.marking = Promise.resolve(ready).then(async (held) => {
       this.markWaiting = null;
+      if (this.leftPage) return { answer: `${CLOSED}the page was left`, skippedNoSocket: true, refused: [], unreached: [], live: false, receipt: null };
       if (held) {
         if (this.#homeDown() && !this.peers.length) {
           return {
@@ -30750,8 +31669,10 @@ class Client {
             skippedNoSocket: true, refused: [], unreached: [], live: false, receipt: null,
           };
         }
+        if (this.pendingLink && this.live(this.pendingLink.id)) { this.#headTo(this.pendingLink.id); this.pendingLink = null; this.marksRelinked++; }
         if (this.pendingLink) {
           const again = await this.#relink();
+          if (this.leftPage) return { answer: `${CLOSED}the page was left`, skippedNoSocket: true, refused: [], unreached: [], live: false, receipt: null };
           if (!again.live) {
             return {
               answer: `skipped: the checkpoint at tick ${again.tick} is stored but not carried, `
@@ -30809,6 +31730,8 @@ class Client {
       + (this.pendingLink ? ` pending link ${this.pendingLink.tick}` : '')
       + (this.marksHeadRecovered ? ` head read back ${this.marksHeadRecovered}` : '')
       + (this.marksRelinked ? ` relinked ${this.marksRelinked}` : '')
+      + (this.marksCaughtUp ? ` caught up ${this.marksCaughtUp}` : '')
+      + (this.marksOut ? ` seats without marks ${this.marksOut}` : '')
       + (this.drops ? ` drops ${this.drops} tries ${this.tries} resumed ${this.resumedAt}` : '')
       + (this.batchesInterrupted ? ` interrupted ${this.batchesInterrupted}` : '')
       + (this.ended ? ` ${this.ending} ${this.endingReason}` : '');
@@ -30820,10 +31743,13 @@ class Client {
     }
   }
 
+  leave() { this.gone = true; this.close(); }
+
   close() {
     this.stakeWatchStopped = true;
     this.leftPage = true;              // the page left: the final mark is not re-offered any more
     if (this.sock) this.sock.close();
+    if (this.connectingSock) { const s = this.connectingSock; this.connectingSock = null; s.close(); }
     for (const link of this.peerLinks.values()) if (link.sock) link.sock.close();
   }
 }
@@ -32312,6 +33238,42 @@ function scrubLogLine(line) {
   return s;
 }
 
+// ---- arena-client/src/seated-list.js
+
+
+const SEATED_COPY_MAX = 64 * 1024;   // a round's bytes, as fetchRound takes them
+const SEATED_COPY_ASK_MS = 6000;
+
+async function takeSeatedList(named, seated, { curve, localOk = false, fetcher = fetch } = {}) {
+  const { round, roundIdHex, nodes, chain, advert } = named;
+  if (!namedClaims(round)) return;
+  const names = (keys) => keys.map(toHex).sort().join();
+  const want = names(seated);
+  if (names(round.nodes) !== want) {
+    const asked = [...new Set(nodes.map((u) => String(u).replace(/\/+$/, '')))].map(async (u) => {
+      try {
+        const r = await fetcher(`${u}/round?id=${roundIdHex}`, { signal: AbortSignal.timeout(SEATED_COPY_ASK_MS) });
+        return r.ok && names(decodeRoundContract(await bytesUpTo(r, SEATED_COPY_MAX)).nodes) === want;
+      } catch { return false; }
+    });
+    if ((await Promise.all(asked)).filter(Boolean).length < namedClaimKeys({ ...round, nodes: seated }).threshold) return;
+  }
+  const list = [...seated].sort(compareBytes);
+  if (names(chain.seatsRead) !== want) {
+    const found = await committeeBonds({ bond: chain.bond, nodes, committee: list, fetcher, enough: COMMITTEE_BONDS_ASKED });
+    const bonds = found.length ? found.slice(0, COMMITTEE_BONDS_ASKED).map((b) => bondProvider(b.where, { fetcher, body: b.body }))
+      : [bondProvider(chain.bond, { fetcher })];
+    const contract = { ...round, nodes: list };
+    const session = await Client.at({ headers: chain.headers, bonds, committee: list, nodes,
+      signedAdvert: advert && advert.signedAdvert ? fromHex(advert.signedAdvert) : undefined },
+    { core: { hash: () => new Uint8Array(32) }, sign: async () => new Uint8Array(64), verify: curve.verify, contract, roundIdGiven: fromHex(roundIdHex), localOk });
+    await session.openRound(contract);
+    chain.bonds = bonds;
+    chain.seatsRead = list;
+  }
+  round.nodes = list;
+}
+
 // ---- arena-protocol/src/trusted-guardian-keys.js
 
 
@@ -32975,11 +33937,16 @@ const subjectOf = (event) => (event && event.kind === 'slash' ? event.proof : ev
 const eventKey = (event) => `${event.kind}:${subjectOf(event)}`;
 
 const arbitrationKeyHex = (x) => (typeof x === 'string' ? x.toLowerCase() : toHex(x));
+const text = (x) => (typeof x === 'string' ? x : '');
+const num = (x) => (Number.isFinite(x) ? x : 0);
 
-function eventStands(said, { keys, k, verify }) {
+function eventStands(said, opts) {
+  try { return standsAsRead(said, opts); } catch { return { ok: false, why: 'that event cannot be read' }; }
+}
+function standsAsRead(said, { keys, k, verify }) {
   const e = said && said.event;
   if (!e || typeof e !== 'object' || !EVENT_KINDS.includes(e.kind)) return { ok: false, why: `an event is one of ${EVENT_KINDS.join(', ')}` };
-  if (!EVENT_SUBJECT_HEX.test(String(subjectOf(e) || ''))) return { ok: false, why: e.kind === 'slash' ? 'a slash names its proof (64 hex)' : 'a liquidation names its federation (64 hex)' };
+  if (!EVENT_SUBJECT_HEX.test(text(subjectOf(e)))) return { ok: false, why: e.kind === 'slash' ? 'a slash names its proof (64 hex)' : 'a liquidation names its federation (64 hex)' };
   if (!Number.isFinite(e.atMs) || !Number.isFinite(e.firstMs)) return { ok: false, why: 'an event says when it was first made and last changed (firstMs, atMs)' };
   if (canonicalJson(e).length > MAX_EVENT_BYTES) return { ok: false, why: 'that event is too large' };
   if (!Number.isInteger(k) || k < 1) return { ok: false, why: 'no arbitration threshold is known for this chain' };
@@ -32987,8 +33954,8 @@ function eventStands(said, { keys, k, verify }) {
   const msg = eventMessage(e);
   const good = new Set();
   for (const s of Array.isArray(said.signatures) ? said.signatures : []) {
-    const key = String((s && s.key) || '').toLowerCase();
-    if (!members.has(key) || good.has(key) || !/^[0-9a-f]{128}$/.test(String(s.sig || ''))) continue;
+    const key = text(s && s.key).toLowerCase();
+    if (!members.has(key) || good.has(key) || !/^[0-9a-f]{128}$/.test(text(s.sig))) continue;
     let ok = false;
     try { ok = verify(fromHex(s.sig), msg, fromHex(key)); } catch { ok = false; }
     if (ok) good.add(key);
@@ -33005,8 +33972,8 @@ function doorOk(door, network) {
 
 function standingLiquidation({ events, federation, network, keys, k, verify }) {
   const fid = String(federation || '').toLowerCase();
-  const mine = (Array.isArray(events) ? events : []).filter((r) => r && r.event && r.event.kind === 'liquidation' && String(r.event.federation || '').toLowerCase() === fid)
-    .sort((a, b) => Number(b.event.atMs) - Number(a.event.atMs));
+  const mine = (Array.isArray(events) ? events : []).filter((r) => r && r.event && r.event.kind === 'liquidation' && text(r.event.federation).toLowerCase() === fid)
+    .sort((a, b) => num(b.event.atMs) - num(a.event.atMs));
   if (!mine.length) return { ok: false, why: 'the arbitration set has published no liquidation of that federation' };
   let why = null;
   for (const r of mine) {
@@ -33093,7 +34060,7 @@ async function presentNotes({ events, network, arbitration = arbitrationOf(netwo
   const out = [];
   if (typeof verify !== 'function') return [{ ok: false, why: 'nothing handed over: no signature check was given to read the arbitration set with' }];
   const mine = [...new Set((held || []).map((f) => String(f).toLowerCase()))];
-  const listed = [...new Set((events || []).filter((r) => r && r.event && r.event.kind === 'liquidation').map((r) => String(r.event.federation || '').toLowerCase()))];
+  const listed = [...new Set((events || []).filter((r) => r && r.event && r.event.kind === 'liquidation').map((r) => (typeof r.event.federation === 'string' ? r.event.federation.toLowerCase() : '')))];
   for (const fid of mine.filter((f) => listed.includes(f))) {
     const st = standingLiquidation({ events, federation: fid, network, keys: arbitration && arbitration.keys, k: arbitration && arbitration.k, verify });
     if (!st.ok) { out.push({ federation: fid, ok: false, why: `nothing handed over: ${st.why}` }); continue; }
@@ -33325,7 +34292,7 @@ function liquidationDoors({ events, network, arbitration = arbitrationOf(network
   const byFid = new Map();
   for (const r of events || []) {
     if (!r || !r.event || r.event.kind !== 'liquidation') continue;
-    const fid = String(r.event.federation || '').toLowerCase();
+    const fid = typeof r.event.federation === 'string' ? r.event.federation.toLowerCase() : '';
     if (!byFid.has(fid)) byFid.set(fid, []);
     byFid.get(fid).push(r);
   }
@@ -33949,8 +34916,38 @@ async function roundVerdict({ roundId, nodes, committee, verify, threshold = nul
 
 const NODES_HOLDING = SETTLEMENT_THRESHOLD;
 const NODE_WAIT_MS = 8000;
+const FINAL_MARK_BYTES_MAX = 4 * 1024 * 1024;
 
-async function secureTranscript({ roundId, entryId, nodes, finalTick, mirror = null, fetcher = fetch, need = NODES_HOLDING, waitMs = NODE_WAIT_MS, keys = null, verify = null } = {}) {
+async function finalMarkSigners({ roundId, entryId, bases, tick, keys, verify, read }) {
+  const q = `round=${toHex(roundId)}&entry=${toHex(entryId)}`, at = (b, door) => read(`${String(b).replace(/\/+$/, '')}/${door}?${q}`);
+  const seats = new Set((keys || []).map((k) => (typeof k === 'string' ? k.toLowerCase() : toHex(k)))), ids = new Set(), signed = new Map();
+  await Promise.all(bases.map(async (base) => {
+    try {
+      const b = await at(base, 'checkpoints');
+      for (let i = b.length - SIGNED_CHECKPOINT_BYTES; i >= 0; i -= SIGNED_CHECKPOINT_BYTES) {
+        const m = decodeCheckpoint(splitSigned(b.subarray(i, i + SIGNED_CHECKPOINT_BYTES)).body);
+        if (m.tick === tick && toHex(m.roundId) === toHex(roundId) && toHex(m.entryId) === toHex(entryId)) { ids.add(toHex(checkpointId(m))); return; }
+      }
+    } catch { /* a seat that does not say holds none that is known */ }
+  }));
+  if (ids.size) await Promise.all(bases.map(async (base) => {
+    try {
+      const b = await at(base, 'receipts'), tried = new Set();
+      for (let i = b.length - SIGNED_RECEIPT_BYTES; i >= 0; i -= SIGNED_RECEIPT_BYTES) {
+        const { body, signature } = splitSignedReceipt(b.subarray(i, i + SIGNED_RECEIPT_BYTES)), r = decodeCheckpointReceipt(body);
+        const id = toHex(r.checkpointId), key = toHex(r.nodePubkey);
+        if (!ids.has(id) || !seats.has(key) || tried.has(id + key)) continue;
+        tried.add(id + key);
+        if (!verify(signature, receiptId(r), r.nodePubkey)) continue;
+        if (!signed.has(id)) signed.set(id, new Set());
+        signed.get(id).add(key);
+      }
+    } catch { /* it adds none */ }
+  }));
+  return Math.max(0, ...[...signed.values()].map((x) => x.size));
+}
+
+async function secureTranscript({ roundId, entryId, nodes, finalTick, mirror = null, fetcher = fetch, need = NODES_HOLDING, waitMs = NODE_WAIT_MS, keys = null, verify = null, finalMark = null } = {}) {
   const q = `round=${toHex(roundId)}&entry=${toHex(entryId)}`;
   const said = [];
   const bounded = async (url, init) => {
@@ -33961,7 +34958,7 @@ async function secureTranscript({ roundId, entryId, nodes, finalTick, mirror = n
     catch (e) { ac.abort(); throw e; }
     finally { clearTimeout(timer); }
   };
-  const readBytes = async (r, ac) => {
+  const readBytes = async (r, ac, max = Infinity) => {
     let stall, total, cut;
     const stop = new Promise((_, no) => { cut = (why) => { ac.abort(); no(new Error(why)); }; });
     const poke = () => { clearTimeout(stall); stall = setTimeout(() => cut(`body stalled for ${waitMs} ms`), waitMs); };
@@ -33975,6 +34972,7 @@ async function secureTranscript({ roundId, entryId, nodes, finalTick, mirror = n
         const { done, value } = await reader.read();
         if (done) break;
         poke(); parts.push(value); n += value.length;
+        if (n > max) cut(`more than ${max} bytes`);
       }
       const out = new Uint8Array(n); let at = 0;
       for (const p of parts) { out.set(p, at); at += p.length; }
@@ -34014,6 +35012,13 @@ async function secureTranscript({ roundId, entryId, nodes, finalTick, mirror = n
   if (best.length < need)
     return { safe: false, need, holders: best.map((h) => h.base), hash: best[0] ? best[0].hash : null, ticks: best[0] ? best[0].ticks : null, mirrored: false,
       why: `${best.length} of the ${need} committee nodes the run needs hold its whole transcript (${said.join('; ') || 'no answer'})` };
+  let marked = null;
+  if (finalMark) {
+    marked = typeof finalMark.seats === 'function' ? finalMark.seats() : await finalMarkSigners({ roundId, entryId, bases: best.map((h) => h.base), tick: finalMark.tick, keys: finalMark.keys, verify: finalMark.verify,
+      read: async (url) => { const { r, ac } = await bounded(url, {}); if (!r.ok) { drop(r); throw new Error(String(r.status)); } return readBytes(r, ac, FINAL_MARK_BYTES_MAX); } });
+    if (marked < need) return { safe: false, need, marked, holders: best.map((h) => h.base), hash: best[0].hash, ticks: best[0].ticks, mirrored: false,
+      why: `${marked} of the ${need} committee nodes the run needs have receipted its final mark` };
+  }
   let mirrored = false, mirrorWhy = null;
   if (mirror) {
     let copy = null;
@@ -34035,7 +35040,7 @@ async function secureTranscript({ roundId, entryId, nodes, finalTick, mirror = n
       } catch (e) { mirrorWhy = e.message; }
     }
   }
-  return { safe: true, need, holders: best.map((h) => h.base), hash: best[0].hash, ticks: best[0].ticks, mirrored,
+  return { safe: true, need, ...(marked === null ? {} : { marked }), holders: best.map((h) => h.base), hash: best[0].hash, ticks: best[0].ticks, mirrored,
     why: `${best.length} committee nodes hold the whole transcript${mirror ? (mirrored ? ', and the mirror took it' : ` (mirror: ${mirrorWhy})`) : ''}` };
 }
 
@@ -34282,8 +35287,7 @@ async function collectZaps({ storage, keep = storage, random, curve, clients, se
     try {
       const r = await fetcher(`${s}/donations?key=${pk}&since=${floorOf(s)}`, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
       if (!r.ok) return [];
-      const list = (await readJsonUpTo(r, DONATIONS_BYTES_MAX)).donations;
-      return (Array.isArray(list) ? list : []).filter((d) => d && /^[0-9a-f]{64}:\d+$/.test(String(d.outpoint))
+      return peerRows(peerAnswer(await readJsonUpTo(r, DONATIONS_BYTES_MAX))?.donations).filter((d) => /^[0-9a-f]{64}:\d+$/.test(String(d.outpoint))
         && /^[0-9a-f]{64}$/i.test(String(d.federationId)) && /^[1-9]\d{0,20}$/.test(String(d.amountMsat)));
     } catch { return []; /* another seat answers for it */ }
   }));
@@ -36797,7 +37801,7 @@ async function submitPick({ entry, stakeLock, nodes, fetcher = fetch, onEntries 
     await Promise.all(chains);
     const took = (await entriesAll).filter((x) => x.status === 201).map((x) => x.node);
     if (refusedWhy || !took.length) return said;
-    const until = Math.max(Date.now() + LOCK_HAND_MS_PICK, Number(stakeLock.handUntilMs || 0));
+    const until = Math.max(Date.now() + (Number(stakeLock.handForMs) || LOCK_HAND_MS_PICK), Number(stakeLock.handUntilMs || 0));
     for (let pause = 1000; Date.now() < until && kinds.some((k) => tookLock.get(k.door).size < took.length); pause = Math.min(pause * 2, 15000)) {
       await new Promise((r) => setTimeout(r, pause));
       await handTo(took);
@@ -37492,7 +38496,7 @@ async function fetchGames({ nodes, fetcher = fetch, answerMs = GAMES_ANSWER_MS, 
   const answers = await Promise.all(unique.map((node) => {
     const abort = new AbortController();
     const one = fetcher(`${node}/games`, { signal: AbortSignal.any ? AbortSignal.any([abort.signal, AbortSignal.timeout(answerMs)]) : AbortSignal.timeout(answerMs) })
-      .then(async (r) => ({ r, body: r.ok ? await answerJsonUpTo(r, GAMES_ANSWER_MAX_BYTES) : null })).catch((e) => ({ e }));   // an over-long answer is that seat's refusal
+      .then(async (r) => ({ r, body: r.ok ? peerAnswer(await answerJsonUpTo(r, GAMES_ANSWER_MAX_BYTES)) : null })).catch((e) => ({ e }));   // an over-long answer is that seat's refusal
     one.then(() => { answeredCount += 1; if (unique.length >= 4 && answeredCount * 4 >= unique.length * 3) setTimeout(settle, GAMES_MOST_MS);
       else if (unique.length >= 4 && answeredCount * 2 >= unique.length) setTimeout(settle, GAMES_HALF_MS); });
     return Promise.race([one, settled.then(() => { abort.abort(); return { e: new Error(`did not answer within ${GAMES_MOST_MS} ms of three quarters of the seats`) }; })]);
@@ -37501,8 +38505,9 @@ async function fetchGames({ nodes, fetcher = fetch, answerMs = GAMES_ANSWER_MS, 
     const { r, body, e } = answers[k];
     if (e) { refused.push(`${node}: ${e.message}`); continue; }
     if (!r.ok) { refused.push(`${node}: answered ${r.status}`); continue; }
+    if (!body) { refused.push(`${node}: its answer is no listing`); continue; }
     answered.add(node);
-    const listed = (body && Array.isArray(body.games)) ? body.games : [];
+    const listed = peerRows(body.games);
     const isKnown = (g) => /^[0-9a-f]{64}$/i.test(String(g && g.id)) && listingOf(String(g.id).toLowerCase(), census).listed === true;
     const read = [...listed.filter(isKnown), ...listed.filter((g) => !isKnown(g))].slice(0, GAMES_PER_SEAT);
     if (listed.length > GAMES_PER_SEAT) refused.push(`${node}: listed ${listed.length} games, only ${GAMES_PER_SEAT} are read (kanban #2558)`);
@@ -38683,7 +39688,7 @@ const dayGameOf = (manifest) => !!manifest && Array.isArray(manifest.duty) && ma
 const DAY_JOIN_LEAD_MS = 20000;
 
 function dayEntryOf({ board, boards, seats, playerHex, startMs, nowMs = Date.now(), leadMs = DAY_JOIN_LEAD_MS }) {
-  const raw = (Array.isArray(boards) ? boards : [board]).filter((b) => b && b.day && Array.isArray(b.runs));
+  const raw = (Array.isArray(boards) ? boards : [board]).map(peerAnswer).filter((b) => b && b.day && Array.isArray(b.runs));
   const all = raw.some((b) => b.level) ? raw.filter((b) => b.level) : raw;
   const asked = Math.max(Number.isInteger(seats) ? seats : 0, all.length);
   const need = Math.floor(asked / 2) + 1;
@@ -38749,7 +39754,7 @@ function readDayBoards({ nodes, roundIdHex, needBoards, fetchJson, waitMs = DAY_
     timer = setTimer(end, waitMs);
     for (const n of nodes) {
       const url = String(n).replace(/^ws/, 'http').replace(/\/+$/, '') + '/day-board?round=' + roundIdHex;
-      Promise.resolve().then(() => fetchJson(url, waitMs)).catch(() => null).then((b) => {
+      Promise.resolve().then(() => fetchJson(url, waitMs)).then(peerAnswer).catch(() => null).then((b) => {
         if (done) return;
         if (b) {
           const level = !!(b.level && /^[0-9a-f]{64}$/.test(String(b.node || '')));
@@ -39823,6 +40828,8 @@ function pocketTicketDecision({ ticket, contract, hosterBondMsat, open = [], now
   if (BigInt(contract.stakeMsat || 0n) <= 0n) return { ok: false, why: 'a free round needs no pocket ticket' };
   if (BigInt(t.expiryMs) !== BigInt(contract.entryCloseMs)) return { ok: false, why: 'a pocket ticket expires at its round\'s entry close' };
   if (!(BigInt(nowMs) < BigInt(contract.entryCloseMs))) return { ok: false, why: 'that round\'s entry is closed' };
+  if (BigInt(contract.entryCloseMs) > POCKET_NUMBER_MOST || pocketCapMsat(contract) > POCKET_NUMBER_MOST)
+    return { ok: false, why: `a pocket ticket's expiry and amount are at most ${POCKET_NUMBER_MOST}` };
   const issued = BigInt(t.issuedMs ?? 0n), skew = issued > BigInt(nowMs) ? issued - BigInt(nowMs) : BigInt(nowMs) - issued;
   if (!samePlayer.some((o) => o.id === idHex) && skew > BigInt(POCKET_ISSUE_SKEW_MS))
     return { ok: false, issueOff: true, why: `a pocket ticket's issue time is the signing seats' time: ${issued} is more than ${POCKET_ISSUE_SKEW_MS / 60000} minutes off this seat's clock` };
@@ -39846,6 +40853,7 @@ function pocketTicketDecision({ ticket, contract, hosterBondMsat, open = [], now
 }
 
 const POCKET_HEARD_SEATS = 2;
+const POCKET_NUMBER_MOST = BigInt(Number.MAX_SAFE_INTEGER);
 const POCKET_HEARD_MOST_MS = 7 * 24 * 3600 * 1000;
 const POCKET_HEARD_PER_SEAT = 20000;
 function pocketHeardStands(msg, { nowMs, isCensusKey, verify, contract = null, contractRoundId = null }) {
@@ -39866,6 +40874,7 @@ function pocketHeardStands(msg, { nowMs, isCensusKey, verify, contract = null, c
   if (!(BigInt(t.expiryMs) > BigInt(nowMs))) return { ok: false, status: 409, why: 'that ticket has expired' };
   if (BigInt(t.expiryMs) > BigInt(nowMs) + BigInt(POCKET_HEARD_MOST_MS)) return { ok: false, status: 409, why: 'a pocket ticket runs to its round\'s entry close, not this long' };
   if (!(BigInt(t.amountMsat) > 0n)) return { ok: false, status: 409, why: 'a pocket ticket holds more than nothing' };
+  if (BigInt(t.amountMsat) > POCKET_NUMBER_MOST) return { ok: false, status: 409, why: `a pocket ticket's amount is at most ${POCKET_NUMBER_MOST} msat` };   // kanban #7399
   return { ok: true, status: 200, why: null, ticket: t, id, seat };
 }
 
@@ -39896,6 +40905,44 @@ function pocketTicketStands(ticket, sigs, { seats, need, verify }) {
   if (!(need > 0)) return { ok: false, why: 'that round names no seats to sign its pocket ticket', seats: [...good] };
   return good.size >= need ? { ok: true, id, seats: [...good], why: null }
     : { ok: false, id, seats: [...good], why: `the pocket ticket is signed by ${good.size} of the round's seats, ${need} are needed` };
+}
+
+const POCKET_LOCKED_TAG = 'ARENA/v1/PocketLocked';
+function pocketLockedDigest({ networkId, round, player, amountMsat }) {
+  const m = new Uint8Array(32 * 3 + 8);
+  m.set(b32(networkId, 'network'), 0); m.set(b32(round, 'round'), 32); m.set(b32(player, 'player'), 64);
+  new DataView(m.buffer).setBigUint64(96, u64P(amountMsat, 'locked amount'));
+  return taggedHash(POCKET_LOCKED_TAG, m);
+}
+const POCKET_LOCK_SHOWN_TAG = 'ARENA/v1/PocketLockShown';
+function pocketLockShownDigest({ networkId, round, player, amountMsat, lock }) {
+  const word = pocketLockedDigest({ networkId, round, player, amountMsat }), shown = new TextEncoder().encode(JSON.stringify([lock.entry, lock.playerSig, lock.stake, lock.fee]));
+  const m = new Uint8Array(32 + shown.length);
+  m.set(word, 0); m.set(shown, 32);
+  return taggedHash(POCKET_LOCK_SHOWN_TAG, m);
+}
+const POCKET_LOCKED_ASK_TAG = 'ARENA/v1/PocketLockedAsk';
+function pocketLockedAskDigest({ to, round, player, atMs }) {
+  const m = new Uint8Array(32 * 3 + 8);
+  m.set(b32(to, 'asked seat'), 0); m.set(b32(round, 'round'), 32); m.set(b32(player, 'player'), 64);
+  new DataView(m.buffer).setBigUint64(96, u64P(atMs, 'ask time'));
+  return taggedHash(POCKET_LOCKED_ASK_TAG, m);
+}
+function pocketLockedStands(locked, { networkId, round, player, hoster, seats, need, verify }) {
+  const amountMsat = String(locked?.amountMsat ?? '');
+  if (!/^(0|[1-9]\d{0,18})$/.test(amountMsat)) return { ok: false, why: 'a statement of what was locked names its amount as a decimal string' };
+  const id = pocketLockedDigest({ networkId, round, player, amountMsat }), not = toHex(b32(hoster, 'hoster'));
+  const left = new Set((seats || []).map((k) => (typeof k === 'string' ? k.toLowerCase() : toHex(k)))), sigs = [];
+  left.delete(not);
+  for (const s of Array.isArray(locked.sigs) ? locked.sigs : []) {
+    if (sigs.length === need) break;
+    const seat = String(s?.seat || '').toLowerCase(), sig = String(s?.sig || '').toLowerCase();
+    if (!left.delete(seat) || !/^[0-9a-f]{128}$/.test(sig)) continue;
+    let good = false; try { good = verify(fromHex(sig), id, fromHex(seat)) === true; } catch { good = false; }
+    if (good) sigs.push({ seat, sig });
+  }
+  return need > 0 && sigs.length >= need ? { ok: true, amountMsat, sigs, why: null }
+    : { ok: false, why: `what was locked is signed by ${sigs.length} of the round's seats, ${need} are needed` };
 }
 
 function pocketScopeDigest({ session, ticketId, mostMsat, expiryMs, origin = null }) {
@@ -39964,7 +41011,7 @@ const pairedMessage = (p, nonce = null) => ({ proto: WALLET_FRAME_PROTO, t: WALL
   ...(/^[0-9a-f]{64}$/.test(String(p.walletKey || '')) ? { walletKey: p.walletKey } : {}) });
 const WALLET_CALL_MS = 20000;
 const WALLET_LONG_CALL_MS = 90000;
-const WALLET_LONG_ASKS = Object.freeze(['pocket.fund', 'pocket.key', 'pocket.return', 'pocket.dayconsent', 'pay', 'collect', 'deposit', 'receive']);
+const WALLET_LONG_ASKS = Object.freeze(['pocket.fund', 'pocket.key', 'pocket.return', 'pocket.dayconsent', 'pocket.entry', 'pay', 'collect', 'deposit', 'receive']);
 const POCKET_SEND_MS = 60000, POCKET_TAKE_BACK_MS = 120000;
 const POCKET_TICKET_ASK_MS = 6000;
 
@@ -40118,7 +41165,8 @@ function walletFrameServer({ nodes, parentOrigin, wallet, identity, committeeOf,
       if (now() - askedMs > POCKET_SEND_MS || !(BigInt(now()) < BigInt(c.entryCloseMs))) return refuse('your wallet took too long for this round: nothing was paid. Try again');
       const took = await lock(`arena-pocket-ticket-${tid}`, async () => {
         if (fundedOnce(ledger.get(tid))) return { ok: false };
-        ledger.set(tid, { state: 'funding', round: ridHex, amountMsat: String(amount.amountMsat), paidMsat: '0', at: now() });
+        const signed = ledger.get(tid)?.entryId;   // a ticket funded again after its notes came back still has its one entry
+        ledger.set(tid, { state: 'funding', round: ridHex, amountMsat: String(amount.amountMsat), paidMsat: '0', at: now(), ...(signed && { entryId: signed }) });
         return { ok: true };
       });
       if (!took.ok) return refuse(TICKET_FUNDED);
@@ -40201,6 +41249,28 @@ function walletFrameServer({ nodes, parentOrigin, wallet, identity, committeeOf,
       let c; try { c = decodeRoundContract(fromHex(String(hexContract))); } catch { return refuse('that is not a round contract'); }
       const k = roundKeyOf(roundId(c), n);
       return { ok: true, sig: toHex(await k.sign(dayEntryPlayerDigest(fromHex(String(entryId))))) };
+    },
+    'pocket.entry': async ({ round, session, order = 0, entry }) => {
+      const p = pockets.get(String(round || '').toLowerCase());
+      if (!p || !p.ticketId || !p.ticket || (Number(p.order) || 0) !== Number(order)) return refuse('this wallet holds no ticket for that entry', { noTicket: true });
+      const no = scopeHolds(p, session, { live: false }); if (no) return no;
+      const signedOne = () => ledger.get(p.ticketId)?.entryId || p.entryId || null;
+      if (entry === undefined) return { ok: true, signed: signedOne() };
+      let e; try { e = decodeEntryContract(fromHex(String(entry))); } catch { return refuse('that is not an entry'); }
+      const rk = keys ? roundKeyOf(fromHex(p.round), Number(p.order) || 0) : identity, t = pocketTicketFromJson(p.ticket.ticket);
+      if (toHex(e.roundId) !== p.round) return refuse('that entry is for another round than the ticket');
+      if (toHex(e.playerPubkey) !== toHex(rk.pubkey)) return refuse('that entry is under another key than the ticket', { noTicket: true });
+      if (e.stakeMsat > t.amountMsat) return refuse(`that entry stakes ${e.stakeMsat} msat, more than the ticket's ${t.amountMsat} msat`);
+      const id = entryId(e), idHex = toHex(id);
+      const took = await lock(`arena-pocket-ticket-${p.ticketId}`, async () => {
+        const signed = signedOne();
+        if (signed && signed !== idHex) return { ok: false, signed };
+        ledger.set(p.ticketId, { state: 'funded', round: p.round, amountMsat: String(p.amountMsat), paidMsat: String(p.paidMsat), at: now(), ...ledger.get(p.ticketId), entryId: idHex });
+        return { ok: true };
+      });
+      if (!took.ok) return refuse('your wallet signed another entry for this round\'s ticket already: one entry a ticket', { signed: took.signed });
+      p.entryId = idHex; saved();
+      return { ok: true, sig: toHex(await rk.sign(pocketEntryDigest(id))) };
     },
     'pocket.session': async ({ round, index, draw }) => {
       if (!keys || typeof keys.sessionSecret !== 'function') return refuse('this wallet makes no session keys');
@@ -40390,13 +41460,20 @@ function walletFrameServer({ nodes, parentOrigin, wallet, identity, committeeOf,
   };
 }
 
-function walletFrameClient(frame, trustedOrigin, { listen = (f) => globalThis.addEventListener('message', f), ms = WALLET_CALL_MS, longMs = WALLET_LONG_CALL_MS } = {}) {
+function walletFrameClient(frame, trustedOrigin, { listen = (f) => globalThis.addEventListener('message', f), ms = WALLET_CALL_MS, longMs = WALLET_LONG_CALL_MS, onLateReturn = () => {} } = {}) {
   const origin = walletOriginOf(trustedOrigin);
   if (!origin) throw new Error('the wallet frame\'s origin is the login page\'s own, and none was handed over');
   const waiting = new Map(); let n = 0;
+  const late = new Map();   // ask id -> the session key of a pocket.fund that timed out
   listen((ev) => {
     if (!ev || ev.source !== frame || walletOriginOf(ev.origin) !== origin) return;
-    const d = ev.data; if (!d || d.proto !== WALLET_FRAME_PROTO || !waiting.has(d.id)) return;
+    const d = ev.data; if (!d || d.proto !== WALLET_FRAME_PROTO) return;
+    if (late.has(d.id)) {
+      const session = late.get(d.id); late.delete(d.id);
+      if (d.ok && d.round && typeof d.ecash === 'string' && d.ecash) ask('pocket.return', { round: d.round, ecash: d.ecash, session }).then((r) => onLateReturn(d.round, r), (e) => onLateReturn(d.round, { ok: false, why: String(e) }));
+      return;
+    }
+    if (!waiting.has(d.id)) return;
     const w = waiting.get(d.id); waiting.delete(d.id); clearTimeout(w.t); w.resolve(d);
   });
   let away = null;
@@ -40404,7 +41481,7 @@ function walletFrameClient(frame, trustedOrigin, { listen = (f) => globalThis.ad
   const gone = (why, { drop = false } = {}) => { away = why || null; if (away && drop) for (const [id, w] of [...waiting]) { waiting.delete(id); clearTimeout(w.t); w.resolve(lost()); } };
   const ask = (name, args = {}) => away ? Promise.resolve(lost()) : new Promise((resolve) => {
     const id = `${Date.now().toString(36)}-${++n}`;
-    const t = setTimeout(() => { waiting.delete(id); resolve({ ok: false, why: NO_ANSWER }); }, WALLET_LONG_ASKS.includes(name) ? Math.max(ms, longMs) : ms);
+    const t = setTimeout(() => { waiting.delete(id); if (name === 'pocket.fund') late.set(id, args && args.session); resolve({ ok: false, why: NO_ANSWER }); }, WALLET_LONG_ASKS.includes(name) ? Math.max(ms, longMs) : ms);
     waiting.set(id, { resolve, t });
     frame.postMessage({ proto: WALLET_FRAME_PROTO, id, ask: name, args }, origin);
   });
@@ -40413,6 +41490,7 @@ function walletFrameClient(frame, trustedOrigin, { listen = (f) => globalThis.ad
     pay: (round, bolt11, session) => ask('pay', { round, bolt11, session }),
     receive: (ecash, round = null) => ask('receive', { ecash, round }), deposit: (msat) => ask('deposit', { msat: String(msat) }),
     key: (contract, order = 0) => ask('pocket.key', { contract, order }), collect: (contract, order = 0) => ask('collect', { contract, order }),
+    entrySig: (o) => ask('pocket.entry', o),
     dayConsent: (contract, order, entryId) => ask('pocket.dayconsent', { contract, order, entryId }), session: (round, index = 0, draw = 0) => ask('pocket.session', { round, index, draw }),
     lock: (contract, order, lock) => ask('pocket.lock', { contract, order, lock }), lockOf: (round, lock, aside = false) => ask('pocket.lock', { round, lock, aside }) };
 }
@@ -40443,7 +41521,7 @@ function savePockets(storage, pockets) {
   const rows = [...pockets.values()].map((p) => ({ round: p.round, amountMsat: String(p.amountMsat), state: p.state, ticketId: p.ticketId || null,
     paidMsat: String(p.paidMsat || 0n), closeMs: Number(p.closeMs), ...(p.scope ? { scope: p.scope } : {}), ...(p.ticket ? { ticket: p.ticket } : {}),
     ...(p.answers ? { answers: p.answers } : {}), ...(Number.isInteger(p.order) ? { order: p.order } : {}), ...(typeof p.contract === 'string' ? { contract: p.contract } : {}),
-    ...(p.collected ? { collected: true } : {}) }));
+    ...(p.collected ? { collected: true } : {}), ...(p.entryId ? { entryId: p.entryId } : {}) }));
   try { storage.setItem(WALLET_POCKETS_KEY, JSON.stringify(rows)); return true; } catch { return false; }
 }
 function loadPockets(storage, nowMs = Date.now()) {
@@ -40456,7 +41534,8 @@ function loadPockets(storage, nowMs = Date.now()) {
       paidMsat: BigInt(r.paidMsat), closeMs: Number(r.closeMs), ...(scopeRow(r.scope) ? { scope: scopeRow(r.scope) } : {}),
       ...(ticketRow(r.ticket) ? { ticket: ticketRow(r.ticket) } : {}), ...(answersRow(r.answers) ? { answers: answersRow(r.answers) } : {}),
       ...(Number.isInteger(r.order) && r.order >= 0 && r.order <= 0xffffffff ? { order: r.order } : {}),
-      ...(typeof r.contract === 'string' && /^[0-9a-f]{2,20000}$/.test(r.contract) ? { contract: r.contract } : {}), ...(r.collected === true ? { collected: true } : {}) });
+      ...(typeof r.contract === 'string' && /^[0-9a-f]{2,20000}$/.test(r.contract) ? { contract: r.contract } : {}), ...(r.collected === true ? { collected: true } : {}),
+      ...(/^[0-9a-f]{64}$/.test(String(r.entryId)) ? { entryId: String(r.entryId) } : {}) });   // the one entry signed for its ticket (pocket.entry)
   }
   return out;
 }
@@ -40695,6 +41774,7 @@ function pocketLobby({ client, sessionSeedHex, curve, verify, now = () => Date.n
     balance: () => client.balance(),
     deposit: (msat) => client.deposit(msat),
     key: (contractHex, order = 0) => client.key(String(contractHex), order),
+    entrySig: (round, order, entry) => client.entrySig({ round: String(round), order: Number(order) || 0, session, ...(entry !== undefined && { entry }) }),
     collect: (contractHex, order = 0) => client.collect(String(contractHex), order),
   };
 }
@@ -40713,6 +41793,11 @@ function framedRoundOf(framed, roundIdHex, order = 0) {
   if (!framed || typeof framed !== 'object') return null;
   const r = framed[`${String(roundIdHex).toLowerCase()}:${Number(order) || 0}`];
   return r && typeof r === 'object' && typeof r.contractHex === 'string' ? r : null;
+}
+function noteFramedRound(framed, roundIdHex, order, contractHex) {
+  const all = framed && typeof framed === 'object' ? framed : {}, n = Number(order) || 0;
+  all[`${String(roundIdHex).toLowerCase()}:${n}`] = Object.assign(framedRoundOf(all, roundIdHex, n) || {}, { contractHex, order: n });
+  return all;
 }
 function framedSawFinal(r) {
   if (!r || r.finalSeen) return;
@@ -40746,6 +41831,54 @@ function framedHold(r) {
   if (r && r.lost) return { state: 'lost' };
   if (!r || r.nothingOwed || r.done || (r.afterFinal || 0) >= FRAMED_AFTER_FINAL_ASKS) return { state: 'released' };
   return { state: 'hold' };
+}
+
+const POCKET_ENTRIES_KEY = 'arena.pocket.entries';
+const ENTRY_SIGN_WAIT_MS = 60000;   // a frame that is not connected yet, or does not answer, is asked again this long
+function pocketEntries({ pocket, framed, session, now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  let all = null;   // this page's own copy, should the storage take nothing
+  const read = () => { if (!all) { try { all = JSON.parse(session.getItem(POCKET_ENTRIES_KEY) || '{}') || {}; } catch { all = {}; } } return all; };
+  const lockOf = (o) => (o && o.txid ? `${toHex(o.txid)}:${String(o.outIdx)}` : '');
+  const slot = (roundIdHex, order) => `${String(roundIdHex).toLowerCase()}:${Number(order) || 0}`;
+  const stop = (why) => Object.assign(new Error(why), { stop: true });
+  const ask = async (roundIdHex, order, hex) => {
+    const P = pocket(), until = now() + ENTRY_SIGN_WAIT_MS;
+    for (;;) {
+      let r; try { r = P ? await P.entrySig(roundIdHex, order, hex) : null; } catch (e) { r = { ok: false, why: (e && e.message) || String(e) }; }
+      if (r && (r.ok || (!r.wait && !/did not answer/.test(String(r.why || ''))))) return r;
+      if (now() >= until) return r || { ok: false, why: 'your wallet at the login page is not connected' };
+      await sleep(1500);
+    }
+  };
+  return {
+    async refusal(roundIdHex, order = 0) {
+      const f = framedRoundOf(framed(), roundIdHex, order); if (!f) return null;
+      const r = await ask(roundIdHex, order);
+      if (r.ok) return r.signed ? 'your wallet signed an entry for this round already, and it signs one a round. Nothing was locked: join another round' : null;
+      if (r.noTicket) return f.funded ? 'your wallet at the login page no longer holds this round\'s ticket. Nothing was locked: join another round' : null;
+      return `your wallet at the login page cannot sign this entry: ${r.why}. Nothing was locked`;
+    },
+    async kept(roundIdHex, order, outpoint, choice) {
+      if (!framedRoundOf(framed(), roundIdHex, order)) return null;
+      const k = read()[slot(roundIdHex, order)];
+      if (!k || !lockOf(outpoint) || k.lock !== lockOf(outpoint)) return null;
+      const entry = decodeEntryContract(fromHex(k.entry));
+      if (k.choice === String(choice)) return { entry, keep: k.keep };
+      const r = await ask(roundIdHex, order);
+      if (!r.ok && !r.noTicket) throw stop(`your wallet at the login page did not say what it signed: ${r.why}. Try again`);
+      if (r.signed !== toHex(entryId(entry))) return null;
+      throw stop('your wallet signed your first choice for this round already, and one stake carries one choice. Make the same choice again, or leave the round: the stake comes back when its lock runs out');
+    },
+    async sign(roundIdHex, order, bytes, { choice, keep = {} } = {}) {
+      if (!framedRoundOf(framed(), roundIdHex, order)) return '';
+      read()[slot(roundIdHex, order)] = { lock: lockOf(decodeEntryContract(bytes).stakeLockOutpoint), choice: String(choice), entry: toHex(bytes), keep };
+      try { session.setItem(POCKET_ENTRIES_KEY, JSON.stringify(all)); } catch { /* this page only */ }
+      const r = await ask(roundIdHex, order, toHex(bytes));
+      if (r.ok && /^[0-9a-f]{128}$/.test(String(r.sig))) return String(r.sig);
+      if (r.noTicket) return '';
+      throw stop(`your wallet at the login page did not sign this entry: ${r.why || 'no signature came'}. It was not sent. Try again; a stake left locked comes back when its lock runs out`);
+    },
+  };
 }
 
 function startPocketLobby({ win = globalThis.window, doc = globalThis.document, session = globalThis.sessionStorage, local = globalThis.localStorage,
@@ -40830,6 +41963,7 @@ function startPocketLobby({ win = globalThis.window, doc = globalThis.document, 
       throw new Error(`your wallet made no session key for this round: ${(r && r.why) || 'no answer'}`);
     },
     lock: async (contractHex, order, raw) => (m.state.paired ? m.client.lock(String(contractHex), order, raw) : notPaired()),
+    entrySig: async (round, order, entry) => (m.state.paired ? pocket().entrySig(round, order, entry) : { ...notPaired(), wait: true }),
     framedKeys: async () => { if (!m.state.paired) { if (m.state.stopped) throw new Error(m.state.stopped); return false; } const h = await m.client.hello(); return !!(h && h.ok && h.framedKeys); },
     connect: (el) => m.overlay(el),
     stop: () => clearInterval(timer),
@@ -40938,7 +42072,7 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          censusEndpoints: censusEndpoints, mergeNodes: mergeNodes,
          gatherHints: gatherHints, hintLobbySearch: hintLobbySearch, moreSeatsForStake: moreSeatsForStake, hintsOfAnswer: hintsOfAnswer, checkedAnnouncements: checkedAnnouncements, fetchAnnouncements: fetchAnnouncements, seatEndpointsOf: seatEndpointsOf, BOOTSTRAP_HINTS: BOOTSTRAP_HINTS, BOOTSTRAP_HINTS_AT: BOOTSTRAP_HINTS_AT, BOOTSTRAP_OPERATORS_NEEDED: BOOTSTRAP_OPERATORS_NEEDED,
          SIGNER_ANSWER_MS: SIGNER_ANSWER_MS,
-         lobbyOnePerKind: lobbyOnePerKind, phraseWalletEntries: phraseWalletEntries, forgetPhrase: forgetPhrase, clientCommittee: clientCommittee, roundAttestors: roundAttestors, clientSettlementSignerNodes: clientSettlementSignerNodes, checkedCensusFor: checkedCensusFor, tooOldFor: tooOldFor, newestCheckedCensus: newestCheckedCensus, federationStatus: federationStatus, approvalFacts: approvalFacts, approvalWords: approvalWords, depositFederation: depositFederation, withdrawFederation: withdrawFederation, safeFederation: safeFederation, custodySummary: custodySummary, custodySays: custodySays, entryWarnings: entryWarnings, warningsSay: warningsSay, federationStatuses: federationStatuses, moveSays: moveSays, migrateFromDraining: migrateFromDraining, MIGRATE_DUST_MSAT: MIGRATE_DUST_MSAT, migratePlayerWallet: migratePlayerWallet, evacuatePlayerWallet: evacuatePlayerWallet, movePlayerWallet: movePlayerWallet, moveCanMsat: moveCanMsat, swapQuote: swapQuote, swapForRound: swapForRound, swapPlayerWalletForRound: swapPlayerWalletForRound, ledgerFederations: ledgerFederations, rememberedInvite: rememberedInvite, federationSays: federationSays, loadSays: loadSays, alarmSays: alarmSays, loadRefusesDeposit: loadRefusesDeposit, pickFederation: pickFederation, moveOffer: moveOffer, FEDERATION_ALLOWS: FEDERATION_ALLOWS, federationIsKnown: federationIsKnown, knownFederation: knownFederation, guardianRowsOf: guardianRowsOf, federationConfirmed: federationConfirmed, confirmFederation: confirmFederation, forgetFederation: forgetFederation, confirmedFederations: confirmedFederations, inviteNamesFederation: inviteNamesFederation, lobbyKeepJoined: lobbyKeepJoined, lobbyRowsAt: lobbyRowsAt, lobbyKeepWhenUnanswered: lobbyKeepWhenUnanswered, lobbyRowOffered: lobbyRowOffered, lobbyRowNotOffered: lobbyRowNotOffered, rowMayBeSeated: rowMayBeSeated, roundSeatedNow: roundSeatedNow, rowAsSeated: rowAsSeated, unplayableWindowLine: unplayableWindowLine, fetchKeylessFederations: fetchKeylessFederations, keylessFundsLine: keylessFundsLine, gatewayUrlsOfView: gatewayUrlsOfView, settledWords: settledWords, onStorageFull: onStorageFull, inactiveFederations: inactiveFederations, nextRoundLine: nextRoundLine, inHoursMinutes: inHoursMinutes, lobbyStakeSats: lobbyStakeSats, SERIES_JOIN_LEAD_MS: SERIES_JOIN_LEAD_MS, FUNDED_JOIN_LEAD_MS: FUNDED_JOIN_LEAD_MS, JOIN_LEAD_MS: JOIN_LEAD_MS, createTrustedGuardianKeys: createTrustedGuardianKeys,
+         lobbyOnePerKind: lobbyOnePerKind, phraseWalletEntries: phraseWalletEntries, forgetPhrase: forgetPhrase, clientCommittee: clientCommittee, roundAttestors: roundAttestors, clientSettlementSignerNodes: clientSettlementSignerNodes, checkedCensusFor: checkedCensusFor, tooOldFor: tooOldFor, newestCheckedCensus: newestCheckedCensus, federationStatus: federationStatus, approvalFacts: approvalFacts, approvalWords: approvalWords, depositFederation: depositFederation, withdrawFederation: withdrawFederation, safeFederation: safeFederation, custodySummary: custodySummary, custodySays: custodySays, entryWarnings: entryWarnings, warningsSay: warningsSay, federationStatuses: federationStatuses, moveSays: moveSays, migrateFromDraining: migrateFromDraining, MIGRATE_DUST_MSAT: MIGRATE_DUST_MSAT, migratePlayerWallet: migratePlayerWallet, evacuatePlayerWallet: evacuatePlayerWallet, movePlayerWallet: movePlayerWallet, moveCanMsat: moveCanMsat, swapQuote: swapQuote, swapForRound: swapForRound, swapPlayerWalletForRound: swapPlayerWalletForRound, ledgerFederations: ledgerFederations, rememberedInvite: rememberedInvite, federationSays: federationSays, loadSays: loadSays, alarmSays: alarmSays, loadRefusesDeposit: loadRefusesDeposit, pickFederation: pickFederation, moveOffer: moveOffer, FEDERATION_ALLOWS: FEDERATION_ALLOWS, federationIsKnown: federationIsKnown, knownFederation: knownFederation, guardianRowsOf: guardianRowsOf, federationConfirmed: federationConfirmed, confirmFederation: confirmFederation, forgetFederation: forgetFederation, confirmedFederations: confirmedFederations, inviteNamesFederation: inviteNamesFederation, lobbyKeepJoined: lobbyKeepJoined, lobbyRowsAt: lobbyRowsAt, lobbyKeepWhenUnanswered: lobbyKeepWhenUnanswered, lobbyRowOffered: lobbyRowOffered, lobbyRowNotOffered: lobbyRowNotOffered, rowMayBeSeated: rowMayBeSeated, roundSeatedNow: roundSeatedNow, rowAsSeated: rowAsSeated, takeSeatedList: takeSeatedList, unplayableWindowLine: unplayableWindowLine, fetchKeylessFederations: fetchKeylessFederations, keylessFundsLine: keylessFundsLine, gatewayUrlsOfView: gatewayUrlsOfView, settledWords: settledWords, onStorageFull: onStorageFull, inactiveFederations: inactiveFederations, nextRoundLine: nextRoundLine, inHoursMinutes: inHoursMinutes, lobbyStakeSats: lobbyStakeSats, SERIES_JOIN_LEAD_MS: SERIES_JOIN_LEAD_MS, FUNDED_JOIN_LEAD_MS: FUNDED_JOIN_LEAD_MS, JOIN_LEAD_MS: JOIN_LEAD_MS, createTrustedGuardianKeys: createTrustedGuardianKeys,
          isLateJoinRound: isLateJoinRound, lateJoinTick: lateJoinTick, runTicksForEntry: runTicksForEntry, entryOpenUntilMs: entryOpenUntilMs, lateJoinLastEntryMs: lateJoinLastEntryMs, LATE_JOIN_JOIN_MS: LATE_JOIN_JOIN_MS,
          hostingOriginOf: hostingOriginOf, hostingOrigins: hostingOrigins, provenHostingOrigins: provenHostingOrigins,
          handoffHostedRound: handoffHostedRound, handoffRankKey: handoffRankKey, handoffHosters: handoffHosters, handoffPickHoster: handoffPickHoster, handoffProveAt: handoffProveAt, handoffCheck: handoffCheck, handoffMake: handoffMake, handoffEncode: handoffEncode, handoffDecode: handoffDecode, handoffPlayUrl: handoffPlayUrl, handoffBackOf: handoffBackOf, handoffReturnUrl: handoffReturnUrl, handoffReturned: handoffReturned, handoffNotice: handoffNotice, handoffResultLine: handoffResultLine, handoffSignedResult: handoffSignedResult, handoffLeaving: handoffLeaving, handoffRemember: handoffRemember, handoffRecordOf: handoffRecordOf, HANDOFF_NOTICE_MS: HANDOFF_NOTICE_MS, HANDOFF_AUTO_MS: HANDOFF_AUTO_MS, HANDOFF_AUTO_RUNNING_MS: HANDOFF_AUTO_RUNNING_MS, handoffNoticeTimes: handoffNoticeTimes, HANDOFF_VERSION: HANDOFF_VERSION, confirmUrl: confirmUrl, confirmRoundOf: confirmRoundOf, confirmCheck: confirmCheck, confirmWords: confirmWords, confirmAnswer: confirmAnswer, askedEntryVerdict: askedEntryVerdict, confirmOrderMost: confirmOrderMost, confirmCostSats: confirmCostSats, confirmAllowanceSet: confirmAllowanceSet, confirmAllowanceOf: confirmAllowanceOf, confirmAllowanceCovers: confirmAllowanceCovers, confirmAllowanceSpend: confirmAllowanceSpend, CONFIRM_ALLOWANCE_KEY: CONFIRM_ALLOWANCE_KEY, CONFIRM_PRICE_SCALE: CONFIRM_PRICE_SCALE, CONFIRM_KINDS: CONFIRM_KINDS, CONFIRM_REQUEST: CONFIRM_REQUEST, CONFIRM_ANSWER: CONFIRM_ANSWER, CONFIRM_READY: CONFIRM_READY,
@@ -40983,7 +42117,7 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          entryUnlocks: entryUnlocks, itemUnlocksOf: itemUnlocksOf,
          entryBreakdown: entryBreakdown, pendingWindowLine: pendingWindowLine, savedLockExpiration: savedLockExpiration,
          localHostName: localHostName, keptNodes: keptNodes, putRoomy: putRoomy,
-         pocketMode: pocketMode, pocketLobby: pocketLobby, keepPocketSeed: keepPocketSeed, mountWalletFrame: mountWalletFrame, startPocketLobby: startPocketLobby, frameDepositOffer: frameDepositOffer, framedPlayer: framedPlayer,
+         pocketMode: pocketMode, pocketLobby: pocketLobby, keepPocketSeed: keepPocketSeed, mountWalletFrame: mountWalletFrame, startPocketLobby: startPocketLobby, frameDepositOffer: frameDepositOffer, framedPlayer: framedPlayer, pocketEntries: pocketEntries, noteFramedRound: noteFramedRound,
          framedRoundOf: framedRoundOf, framedSawFinal: framedSawFinal, framedRefused: framedRefused, collectFramedRound: collectFramedRound, framedHold: framedHold,
          locksForRound: locksForRound, oneRoundNeedMsat: oneRoundNeedMsat, inviteFederationId: inviteFederationId,
          toHex: toHex, fromHex: fromHex };
