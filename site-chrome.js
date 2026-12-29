@@ -8,7 +8,7 @@
 // Proposals, Health, the Referral Program and its demo (this site), the docs (docs.bitcoinarena.io, bitcoinarena.io/docs) and the
 // explorer (explorer.bitcoinarena.io), each page with one line right after <body>:
 //
-//     <script src="https://testnet.bitcoinarena.io/site-chrome.js"></script>          (on this site: src="/site-chrome.js")
+//     <script src="https://testnet.bitcoinarena.io/site-chrome.js"></script>          (on this site: src=/site-chrome.js)
 //
 // The pages on other domains load it from this site, not a copy: the menu, the look and the build line stay one, and a page of this site
 // that changes them changes them everywhere at its next deploy. The header is the games screen's bar (index.html, #arena-wallet-bar): the
@@ -26,7 +26,7 @@
   if (!me || document.getElementById('asc-bar')) return;
   // THIS SITE: where the script came from (testnet.bitcoinarena.io live; a test server's own address in a test)
   var site = new URL('/', me.src).href;
-  var STAMP = 'UI 2026.2.0-rc.5';
+  var STAMP = 'UI 1229g';
   var LINKS = [['Proposals', site + 'proposals/'], ['Explorer', 'https://explorer.bitcoinarena.io/'], ['Health', site + 'health/'], ['Referral Program', site + 'referral/']];
   var esc = function (s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
   // the page this is, marked in the menu: same host and the path starts with the link's (any page of the explorer is the Explorer)
