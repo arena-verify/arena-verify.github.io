@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
-<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval' 'unsafe-hashes' 'sha256-0vrHpVxbdDHwrzRp3pk1hH+Rl8onc9E9pYjZYYNoXlk=' 'sha256-1sqDg2uIKz4sCQsbl5+CB739ieLEii3fTEIzaGig/bk=' 'sha256-6pWUk506eakgwCdtjzDbwLd7GhCS9ICnq8FRLzYKSyw=' 'sha256-7/aT5ib+vTfpumoB9MCQWS+m9oy3w6z4m91K515rxow=' 'sha256-C3pdddQxy7u/02LpaI5g/W+sDsR4PdniLBa25RRZceE=' 'sha256-CLfWs8TNXq78s/MSHGP1ADHGBxTvYW7LWbfXjeca/R8=' 'sha256-iK0H8CojM2mxL1WupH78XxwFasdHU+Da1M+iwT1wo/M=' 'sha256-CvEaEgd1YZW/SEqcSWYfqvsY82TiGxIDOOhecqDm+qw=' 'sha256-5osH9KXw3jl0YtlytRSFdcm+obGdVeMA4r3o7SxUkQY=' 'sha256-LUtZ8HftyiqEKTiqzLMvjoOx28ybVVhQ6UqWFJjrBy4=' 'sha256-M5GfjBGyq6SuD2BJcp6hlVmUKN/fta7OZ06XXPAdBMQ=' 'sha256-PtseZWGRcqaCK0ye9LfaA5CpNFA06i0jNUIxJDGe+XY=' 'sha256-VG7rOuSZZUgQZgAdgyUJb5i0ewOW91IXE/TLyOblWzQ=' 'sha256-X+jZ2u6YbtqMi2TJ6+tlnmUVcBANw0Ei8NiQvqgIWiM=' 'sha256-dB6Lj1TLH18oiO0kGaKf7t4DjAYuEM1+EQ2Ny7gr9LA=' 'sha256-RKV7ot3NLT6Ffh4SmoncsLcp57Zl/7xzpoWpMr+ufuM=' 'sha256-dbvMBGND9PI+/6mZ7WR3Pj7e35x8uEV/cYT1Jt/hZ5c=' 'sha256-ekvLWdDSCph3qp4P562kSCrehHDPeGcSPsbPPqyGxkY=' 'sha256-hAc3Fo5umCJe3qrQcXPjzvh6tCTcay0S4xBktvj2RHc=' 'sha256-7bCzn+XDUaw/ADgb/YFIr9cVKgTycSvK2mXHm9zS3UU=' 'sha256-qHU+lSzcDML3G9luJbH2DzmPg+2l2g70tV4n2bBNnyk=' 'sha256-sl3yBelBqAT1v4nmbnvSV99vHseF9N34GXNkuWQnnSg=' 'sha256-ucJOuu+dTcHAGQy0C+nb1bJrwh55GG3/c3AXHpUe6F4=' 'sha256-uzZwTitLUKNREmkyc9qDiuF8DtIeVD6Ehr1Fno+wZxc=' 'sha256-xEv+xGDA6MVzfDp8nnClhnSqK9kIrSEinETAErexDRU=' 'sha256-xHiuQAMk3eekQ7IbIZumjIkocXb1RDK3S0enVPWJmWQ=' 'sha256-xW9IdDEBLUTNzAuH5MBeia8LDu06Pa+VFpQxQetQJmo=' 'sha256-zcka1vNWuIZlFjTaOFjbwWlAnf+XlvDZXzxEYXwJL5c='; style-src 'self' 'unsafe-hashes' 'sha256-+Sz7UVbGpHDb3n1JfZ44f1Kf3VLPIWNPMnKoc0Ne9wk=' 'sha256-/Osk5U0VJ0bt6ASZ45DSNMbHWwlaY08UPITOhrWWP4M=' 'sha256-1CqeTDfWy9JiJPRFTE4Dx/uQfkFK00HfOrDJfxdvDoo=' 'sha256-7glP1C2vjyQJqlr+Hp7WG2phFF27oMfbwDBd1i52VG8=' 'sha256-7tsmGaw+rilRAyeDpgSgI1BtB1Cj9tGH8tjHKYTiDaE=' 'sha256-8+pnrKBi/2IxKpASF0xjFQ1jW7DS+873U1d8rf2JPNg=' 'sha256-C01/ru/fcUR8yp4zLg1WLbpNgMRfXNHzMSpa15vfcw8=' 'sha256-GScRnwkhKdIBTIDeOWkLv8E4DcRvCeqwEDJPaG9dc+E=' 'sha256-HjtnHBMLEGzxer+8Bvi+qQhpXWjSQItCHuKXxDIiWLY=' 'sha256-Hs2tbx9T+XcISdaHWZYJxlVxItRPvnYEjRyPPxIOYW8=' 'sha256-OGHJDqeDCQjieuaWbFnH70M0a5VyLLauacZ3prTe+mQ=' 'sha256-PBM4uFGRTDaRopLep9NoyVwHxLRwpcLoWlWrX3pM4P8=' 'sha256-Vb8ALPSw2jzcaxyuAJZg0diWow+63vrFwD/8sYrqo3g=' 'sha256-W/93824ymuFgAkipJT8fURW6zJnFhCehnDALZ6TQWeY=' 'sha256-ZjHWwuAWlAEZWTU8F0+UIszHFrj8wq22UpKxq6KUego=' 'sha256-a9fD0G+Z3D9QK6qK83gneII+PUbLSxvqM6f1kvjlTrw=' 'sha256-aqNNdDLnnrDOnTNdkJpYlAxKVJtLt9CtFLklmInuUAE=' 'sha256-bIOzi5SXzWGd493uydNk4l5LPm3u908UW+xmsZWKqHY=' 'sha256-btH05/1SB4bJNAIJswuUO7Xi3nPhfVnxc8O91RaKhUs=' 'sha256-g3JdLG4AGBF2Dco/JPDrbKcJXqUyg08GNvfSPehNIxk=' 'sha256-mCraapk04xBl7PjCeCtjP2mJN86pEvlxyuMl8RtSCBg=' 'sha256-rbDMaQ2Hi7X/MwLIF5Ei+QeexIysNP3G8ULTj8Jpqx4=' 'sha256-rsUI6/2gCYaTHC5q7I4loELdsig5jgoeptUDr4+adFk=' 'sha256-tCt5gI/dY61HvLyLP+vnj7Ps9hKBvYGMJDxkMfjkZpg=' 'sha256-wpIZt1kcAH4ChpKGcEzgJlox4bfg9G+Z0Z9raA1NYEg='; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https: wss: data: blob:; worker-src 'self' blob:; manifest-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'">
+<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval' 'unsafe-hashes' 'sha256-0vrHpVxbdDHwrzRp3pk1hH+Rl8onc9E9pYjZYYNoXlk=' 'sha256-1sqDg2uIKz4sCQsbl5+CB739ieLEii3fTEIzaGig/bk=' 'sha256-6pWUk506eakgwCdtjzDbwLd7GhCS9ICnq8FRLzYKSyw=' 'sha256-7/aT5ib+vTfpumoB9MCQWS+m9oy3w6z4m91K515rxow=' 'sha256-C3pdddQxy7u/02LpaI5g/W+sDsR4PdniLBa25RRZceE=' 'sha256-CLfWs8TNXq78s/MSHGP1ADHGBxTvYW7LWbfXjeca/R8=' 'sha256-iK0H8CojM2mxL1WupH78XxwFasdHU+Da1M+iwT1wo/M=' 'sha256-CvEaEgd1YZW/SEqcSWYfqvsY82TiGxIDOOhecqDm+qw=' 'sha256-5osH9KXw3jl0YtlytRSFdcm+obGdVeMA4r3o7SxUkQY=' 'sha256-LUtZ8HftyiqEKTiqzLMvjoOx28ybVVhQ6UqWFJjrBy4=' 'sha256-M5GfjBGyq6SuD2BJcp6hlVmUKN/fta7OZ06XXPAdBMQ=' 'sha256-PtseZWGRcqaCK0ye9LfaA5CpNFA06i0jNUIxJDGe+XY=' 'sha256-VG7rOuSZZUgQZgAdgyUJb5i0ewOW91IXE/TLyOblWzQ=' 'sha256-X+jZ2u6YbtqMi2TJ6+tlnmUVcBANw0Ei8NiQvqgIWiM=' 'sha256-hWSWMv/AGmLkTMUdLuXsAl7z1ydWZiJDJoA1MVH2sOs=' 'sha256-RKV7ot3NLT6Ffh4SmoncsLcp57Zl/7xzpoWpMr+ufuM=' 'sha256-dbvMBGND9PI+/6mZ7WR3Pj7e35x8uEV/cYT1Jt/hZ5c=' 'sha256-ekvLWdDSCph3qp4P562kSCrehHDPeGcSPsbPPqyGxkY=' 'sha256-feLqFsXF+tUcL3uX+OHJM1LDHa9HMnbLXbgwfXu4MRw=' 'sha256-7bCzn+XDUaw/ADgb/YFIr9cVKgTycSvK2mXHm9zS3UU=' 'sha256-qHU+lSzcDML3G9luJbH2DzmPg+2l2g70tV4n2bBNnyk=' 'sha256-sl3yBelBqAT1v4nmbnvSV99vHseF9N34GXNkuWQnnSg=' 'sha256-ucJOuu+dTcHAGQy0C+nb1bJrwh55GG3/c3AXHpUe6F4=' 'sha256-uzZwTitLUKNREmkyc9qDiuF8DtIeVD6Ehr1Fno+wZxc=' 'sha256-xEv+xGDA6MVzfDp8nnClhnSqK9kIrSEinETAErexDRU=' 'sha256-xHiuQAMk3eekQ7IbIZumjIkocXb1RDK3S0enVPWJmWQ=' 'sha256-xW9IdDEBLUTNzAuH5MBeia8LDu06Pa+VFpQxQetQJmo=' 'sha256-zcka1vNWuIZlFjTaOFjbwWlAnf+XlvDZXzxEYXwJL5c='; style-src 'self' 'unsafe-hashes' 'sha256-+Sz7UVbGpHDb3n1JfZ44f1Kf3VLPIWNPMnKoc0Ne9wk=' 'sha256-/Osk5U0VJ0bt6ASZ45DSNMbHWwlaY08UPITOhrWWP4M=' 'sha256-1CqeTDfWy9JiJPRFTE4Dx/uQfkFK00HfOrDJfxdvDoo=' 'sha256-7glP1C2vjyQJqlr+Hp7WG2phFF27oMfbwDBd1i52VG8=' 'sha256-7tsmGaw+rilRAyeDpgSgI1BtB1Cj9tGH8tjHKYTiDaE=' 'sha256-8+pnrKBi/2IxKpASF0xjFQ1jW7DS+873U1d8rf2JPNg=' 'sha256-C01/ru/fcUR8yp4zLg1WLbpNgMRfXNHzMSpa15vfcw8=' 'sha256-GScRnwkhKdIBTIDeOWkLv8E4DcRvCeqwEDJPaG9dc+E=' 'sha256-HjtnHBMLEGzxer+8Bvi+qQhpXWjSQItCHuKXxDIiWLY=' 'sha256-Hs2tbx9T+XcISdaHWZYJxlVxItRPvnYEjRyPPxIOYW8=' 'sha256-Iwdt0OFjChogvK9jSSMfRtBX4+tJpDWY3k3a8sA/g7Q=' 'sha256-OGHJDqeDCQjieuaWbFnH70M0a5VyLLauacZ3prTe+mQ=' 'sha256-PBM4uFGRTDaRopLep9NoyVwHxLRwpcLoWlWrX3pM4P8=' 'sha256-Vb8ALPSw2jzcaxyuAJZg0diWow+63vrFwD/8sYrqo3g=' 'sha256-W/93824ymuFgAkipJT8fURW6zJnFhCehnDALZ6TQWeY=' 'sha256-ZjHWwuAWlAEZWTU8F0+UIszHFrj8wq22UpKxq6KUego=' 'sha256-a9fD0G+Z3D9QK6qK83gneII+PUbLSxvqM6f1kvjlTrw=' 'sha256-aqNNdDLnnrDOnTNdkJpYlAxKVJtLt9CtFLklmInuUAE=' 'sha256-bIOzi5SXzWGd493uydNk4l5LPm3u908UW+xmsZWKqHY=' 'sha256-btH05/1SB4bJNAIJswuUO7Xi3nPhfVnxc8O91RaKhUs=' 'sha256-g3JdLG4AGBF2Dco/JPDrbKcJXqUyg08GNvfSPehNIxk=' 'sha256-rbDMaQ2Hi7X/MwLIF5Ei+QeexIysNP3G8ULTj8Jpqx4=' 'sha256-rsUI6/2gCYaTHC5q7I4loELdsig5jgoeptUDr4+adFk=' 'sha256-tCt5gI/dY61HvLyLP+vnj7Ps9hKBvYGMJDxkMfjkZpg=' 'sha256-wpIZt1kcAH4ChpKGcEzgJlox4bfg9G+Z0Z9raA1NYEg='; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https: wss: data: blob:; worker-src 'self' blob:; manifest-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'">
 <script id="arena-frame">
   // THE APP RUNS ONLY IN THE LOGIN PAGE'S FRAME (kanban #4406, a step of #3930; ruling 12713 Q6; spec §24C.3 (B) 6-8, §24C.4). Opened as a tab of
   // its own this page shows nothing but "Open your login page": no script of the app runs and it has no field. In a frame it speaks arena-frame/1
@@ -1087,6 +1087,9 @@
     .arena-wait { position: absolute; left: 0; right: 0; top: 100%; text-align: right; }
     #arena-money > .arena-wait, #arena-wallet-bar > .arena-wait { pointer-events: none; }
     .arena-wait[hidden] { display: none; }
+    .arena-way { position: absolute; right: 0; top: calc(100% + 18px); box-sizing: border-box; max-width: min(360px, 100%); padding: 6px 10px; border-radius: 0 0 8px 8px; background: #0d1014; color: #f7a64a; font: 400 12px/1.4 system-ui, sans-serif; text-align: right; overflow-wrap: anywhere; }
+    .arena-way .linkish { display: block; margin-left: auto; } .arena-way .linkish[hidden] { display: none; } .arena-way .arena-wait { position: static; }
+    body.arena-playing .arena-way { display: none; }
     .arena-wait .t { display: block; height: 3px; overflow: hidden; background: rgba(247,147,26,.2); }
     .arena-wait .t i { display: block; height: 100%; width: 0; background: #f7931a; transition: width .2s; }
     .arena-wait .w { display: inline-block; margin-right: 8px; padding: 0 6px; border-radius: 0 0 6px 6px; background: #0d1014; color: #f7a64a; font: 400 11px/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums; }
@@ -2090,7 +2093,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
   <a id="arena-foot-night" href="https://bitcoinarena.io/night/?utm_source=night&amp;utm_medium=app&amp;utm_content=foot" target="_blank" rel="noopener">Night</a>
   <button type="button" id="arena-foot-topup">Get 300 sats</button>
   <div id="arena-social" class="arena-social"><a href="https://x.com/bitcoinarena_io" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on X" title="X"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"/></svg></a><a href="https://discord.gg/9zZbASZyue" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on Discord" title="Discord"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.211.375-.445.865-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.028C.533 9.046-.32 13.58.099 18.058a.082.082 0 0 0 .031.056 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.873-1.295 1.226-1.994a.076.076 0 0 0-.042-.106 13.1 13.1 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .078-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.009c.12.099.246.198.373.292a.077.077 0 0 1-.007.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.363 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.095 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.095 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg></a><a href="https://t.me/bitcoinarena_io" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on Telegram" title="Telegram"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0Zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635Z"/></svg></a><a href="https://github.com/bitcoinarena" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on GitHub" title="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></a><a href="https://njump.me/npub1p8dl6aewvlszgsxlvpzznaruw3mx3wpt3699zgwnv7tk5pk790msqkqyh2" target="_blank" rel="me noopener noreferrer" aria-label="Bitcoin Arena on Nostr - verified as bitcoinarena.io (NIP-05)" title="Nostr: bitcoinarena.io &#10003;"><svg viewBox="48 44 167 167" aria-hidden="true" focusable="false"><path d="M210.8 199.4c0 3.1-2.5 5.7-5.7 5.7h-68c-3.1 0-5.7-2.5-5.7-5.7v-15.5c.3-19 2.3-37.2 6.5-45.5 2.5-5 6.7-7.7 11.5-9.1 9.1-2.7 24.9-.9 31.7-1.2 0 0 20.4.8 20.4-10.7s-9.1-8.6-9.1-8.6c-10 .3-17.7-.4-22.6-2.4-8.3-3.3-8.6-9.2-8.6-11.2-.4-23.1-34.5-25.9-64.5-20.1-32.8 6.2.4 53.3.4 116.1v8.4c0 3.1-2.6 5.6-5.7 5.6H57.7c-3.1 0-5.7-2.5-5.7-5.7v-144c0-3.1 2.5-5.7 5.7-5.7h31.7c3.1 0 5.7 2.5 5.7 5.7 0 4.7 5.2 7.2 9 4.5 11.4-8.2 26-12.5 42.4-12.5 36.6 0 64.4 21.4 64.4 68.7v83.2ZM150 99.3c0-6.7-5.4-12.1-12.1-12.1s-12.1 5.4-12.1 12.1 5.4 12.1 12.1 12.1S150 106 150 99.3Z"/></svg></a></div>
-  <div id="arena-build"><span class="ui-stamp" title="Page version (UI build). Please name it when you report a bug.">UI 1229g</span></div>
+  <div id="arena-build"><span class="ui-stamp" title="Page version (UI build). Please name it when you report a bug.">UI 1230b</span></div>
   <div id="arena-fps" role="button" title="tap: frame-rate test"><span id="arena-fps-now">– fps</span><span id="arena-fps-bench"></span></div>
   <div id="arena-money">
     <a id="arena-game-home" href="https://bitcoinarena.io/" title="bitcoinarena.io" aria-label="Bitcoin Arena - bitcoinarena.io"><img class="arena-brand-mark" src="arena-mark-52.webp" srcset="arena-mark-52.webp 1x, arena-mark-120.webp 2x" width="49" height="26" alt="" aria-hidden="true"><span>Bitcoin Arena</span></a>
@@ -3231,7 +3234,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
   <div id="arena-shop" role="dialog" aria-modal="true" aria-labelledby="arena-shop-title"><div class="box"><button type="button" class="back">&larr; Back</button><button type="button" class="sheet-close">&#10005; Close</button><div class="brand">Shop</div><h2 id="arena-shop-title">Shop</h2><div class="head">Bought once with your wallet, yours for good in every round of this game.</div><div class="items"></div><div class="state" role="status" aria-live="polite"></div></div></div>
   <div id="arena-zap" role="dialog" aria-modal="true" aria-label="Zap"></div>
   <div id="arena-pop" role="dialog" aria-modal="true" aria-labelledby="arena-pop-title"><div class="card"><div class="top"><h3 id="arena-pop-title"></h3><button type="button" aria-label="Close">&times;</button></div><div class="body"></div></div></div>
-  <div id="arena-games" class="compact"><div class="box"><div class="layout-switch" role="group" aria-label="layout"><button type="button" data-layout="compact" title="Tiles" aria-label="Tiles" aria-pressed="true"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg></button><button type="button" data-layout="list" title="Details" aria-label="Details" aria-pressed="false"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="2" width="14" height="3" rx="1"/><rect x="1" y="6.5" width="14" height="3" rx="1"/><rect x="1" y="11" width="14" height="3" rx="1"/></svg></button></div><div class="brand">Bitcoin Arena</div><h2>Choose an App</h2><p class="lead">Games and prediction markets for bitcoin, run by independent nodes.</p><div class="list"></div><div class="why"></div><div class="foot-row"><span class="build-line" title="Page version (UI build). Please name it when you report a bug.">UI 1229g</span><span class="arena-social"><a href="https://x.com/bitcoinarena_io" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on X" title="X"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"/></svg></a><a href="https://discord.gg/9zZbASZyue" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on Discord" title="Discord"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.211.375-.445.865-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.028C.533 9.046-.32 13.58.099 18.058a.082.082 0 0 0 .031.056 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.873-1.295 1.226-1.994a.076.076 0 0 0-.042-.106 13.1 13.1 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .078-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.009c.12.099.246.198.373.292a.077.077 0 0 1-.007.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.363 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.095 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.095 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg></a><a href="https://t.me/bitcoinarena_io" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on Telegram" title="Telegram"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0Zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635Z"/></svg></a><a href="https://github.com/bitcoinarena" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on GitHub" title="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></a></span><button type="button" class="donate-btn" title="Donate to the protocol developers" onclick="window.ARENA_DONATE_OPEN && window.ARENA_DONATE_OPEN(null)">&hearts; Donate</button></div></div></div>
+  <div id="arena-games" class="compact"><div class="box"><div class="layout-switch" role="group" aria-label="layout"><button type="button" data-layout="compact" title="Tiles" aria-label="Tiles" aria-pressed="true"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg></button><button type="button" data-layout="list" title="Details" aria-label="Details" aria-pressed="false"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="2" width="14" height="3" rx="1"/><rect x="1" y="6.5" width="14" height="3" rx="1"/><rect x="1" y="11" width="14" height="3" rx="1"/></svg></button></div><div class="brand">Bitcoin Arena</div><h2>Choose an App</h2><p class="lead">Games and prediction markets for bitcoin, run by independent nodes.</p><div class="list"></div><div class="why"></div><div class="foot-row"><span class="build-line" title="Page version (UI build). Please name it when you report a bug.">UI 1230b</span><span class="arena-social"><a href="https://x.com/bitcoinarena_io" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on X" title="X"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"/></svg></a><a href="https://discord.gg/9zZbASZyue" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on Discord" title="Discord"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.211.375-.445.865-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.028C.533 9.046-.32 13.58.099 18.058a.082.082 0 0 0 .031.056 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.873-1.295 1.226-1.994a.076.076 0 0 0-.042-.106 13.1 13.1 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .078-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.009c.12.099.246.198.373.292a.077.077 0 0 1-.007.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.363 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.095 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.095 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg></a><a href="https://t.me/bitcoinarena_io" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on Telegram" title="Telegram"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0Zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635Z"/></svg></a><a href="https://github.com/bitcoinarena" target="_blank" rel="noopener noreferrer" aria-label="Bitcoin Arena on GitHub" title="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></a></span><button type="button" class="donate-btn" title="Donate to the protocol developers" onclick="window.ARENA_DONATE_OPEN && window.ARENA_DONATE_OPEN(null)">&hearts; Donate</button></div></div></div>
   <div id="boot" data-build="0.0.58">
     <div id="site-splash"><div class="icons" id="site-icons"></div><div class="name" id="site-name"></div></div>
     <script>
@@ -3279,7 +3282,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
       // the first paint says (seedBroughtIn); the line is not shown for it here either.
       try { if (window.ARENA_BROWSER_STORE().getItem('arena.backup.quiet') !== '1' && sessionStorage.getItem('arena.player.seed.from') !== 'imported' && sessionStorage.getItem('arena.player.seed.from') !== 'pocket') { document.getElementById('arena-backup-notice').textContent = 'This wallet has no backup. Lose this browser and the money in it is gone - write your 24 words down now.'; document.getElementById('arena-backup-warn').style.display = 'flex'; } } catch (e) { /* no storage: the first paint says it */ }
     </script>
-    <div class="build-line" id="boot-build" title="Page version (UI build). Please name it when you report a bug.">UI 1229g</div>
+    <div class="build-line" id="boot-build" title="Page version (UI build). Please name it when you report a bug.">UI 1230b</div>
     <div id="arena-deposit"></div>
     <div id="err"></div>
     <div id="arena-donation-noted"></div>
@@ -3390,7 +3393,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
        ARENA_ROUND is undefined here rather than filled in with something
        plausible: a round contract is agreed before anyone moves, and inventing
        one in the page would be inventing a lobby. -->
-  <script src="arena-client.js?v=1549051bfcd87eb6"></script>
+  <script src="arena-client.js?v=0ff448f0734c7278"></script>
   <!-- Same secp256k1 the daemons use. Without it a named round never joins. -->
   <script src="arena-curve.js?v=8c54ff1fb39cb6f5"></script>
   <!-- A LOST LOAD OF THE CURVE IS LOADED AGAIN (kanban #7433): without it no round's key is made and nothing is checked. Asked again at once and a
@@ -4369,7 +4372,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
             const again = await window.ARENA_ENTRY_AGAIN(wait, contract ? C.sharesNeededFor(contract) : 0, lockBy);
             console.log('[arena] #6779 round ' + wait.roundIdHex.slice(0, 8) + ': the entry posted again after a reload: ' + (again.ok ? (again.unsure ? 'too few seats answered to tell' : 'in') : again.why));
             if (!again.ok) { endWait(true); keepWait(null); freeWait(wait); card('You are not in this round', ['The page was reloaded before the round took your entry, and it does not take it now: ' + again.why, 'Your stake was not played. It comes back to your wallet by itself.'], [{ label: 'Close', onclick: close }], roundCrumbs('find')); moveOn(); return; }
-            wait.posting = null; wait.locking = !again.locked; wait.unsure = !!again.unsure; keepWait(wait);
+            wait.posting = null; wait.playerSig = null; wait.locking = !again.locked; wait.unsure = !!again.unsure; keepWait(wait);
           }
           while (!window.ARENA_GAMES_FULL && left()) await pause(100);
           // reloaded before the round's nodes were drawn, or while the seats still took the locks: both are done first, from the round and the kept lock
@@ -4879,7 +4882,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
           quiet: () => !!(window.ARENA_QUIET && window.ARENA_QUIET()),
           // where this tab's own wallet still holds sats of a pocket (kanban #7202), from the last read of the balance
           holds: () => ((window.ARENA_WALLET_BALANCE && window.ARENA_WALLET_BALANCE.parts) || []).filter((p) => p && Number(p.sats) > 0).map((p) => p.federation),
-          onBalance: (b) => { window.ARENA_POCKET_BALANCE = b; if (window.ARENA_SUM_BALANCES) window.ARENA_SUM_BALANCES(); },
+          onBalance: (b) => { window.ARENA_POCKET_BALANCE = b; if (window.ARENA_PAINT_POCKET_WAY) window.ARENA_PAINT_POCKET_WAY(); if (window.ARENA_SUM_BALANCES) window.ARENA_SUM_BALANCES(); },
           onState: (st) => { window.ARENA_POCKET_STATE = st; window.ARENA_POCKET_CONNECT_PAINT(st); },
           // kanban #6892: rounds he entered on another device. Looked for only while this page is idle: seen, no game, no tile or order under way, nothing touched for three seconds
           idle: () => document.visibilityState === 'visible' && performance.now() > 10000 && Date.now() - touchedMs > 3000 && !window.ARENA_PLAY_FRAME_END && !(window.ARENA_ORDER_BUSY_UNTIL > Date.now())
@@ -4895,6 +4898,38 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
         }
       }
     } catch (e) { console.warn('[arena] #4895 the wallet frame did not start: ' + ((e && e.message) || e)); window.ARENA_POCKET = null; }
+    // THE WAY BACK, BESIDE THE WALLET'S SATS (kanban #5414): the wallet frame's balance answer names it (`way`) with the words (`note`); no `way` = nothing drawn
+    window.ARENA_PAINT_POCKET_WAY = (() => {
+      let busy = false, said = '', saidUntil = 0;
+      const paint = () => {
+        const P = window.ARENA_POCKET, b = P && window.ARENA_POCKET_BALANCE, way = b && b.way;
+        const show = !!(busy || (way && way.go) || (P && said && Date.now() < saidUntil));
+        for (const head of ['arena-wallet-bar', 'arena-money']) {
+          const at = document.getElementById(head); if (!at) continue;
+          let el = document.getElementById(head + '-way');
+          if (!show) { if (el) el.remove(); continue; }
+          if (!el) {
+            el = document.createElement('div'); el.id = head + '-way'; el.className = 'arena-way';
+            const words = document.createElement('span'), btn = document.createElement('button'), bar = document.createElement('div'), t = document.createElement('span');
+            btn.type = 'button'; btn.className = 'linkish'; bar.className = 'arena-wait unknown'; t.className = 't'; t.append(document.createElement('i')); bar.append(t);
+            el.append(words, btn, bar); at.append(el); el.words = words; el.btn = btn; el.bar = bar;
+            btn.onclick = async () => {
+              const now = window.ARENA_POCKET, w = window.ARENA_POCKET_BALANCE && window.ARENA_POCKET_BALANCE.way; if (busy || !now || !w) return;
+              busy = true; said = ''; paint();
+              let r; try { r = await now.mount.client.place(w.go); } catch (e) { r = { ok: false, why: String((e && e.message) || e) }; }
+              said = r && r.ok ? 'Done' : String((r && r.why) || 'your wallet did not answer'); saidUntil = Date.now() + (r && r.ok ? 5000 : 30000);
+              try { await now.read(); } catch (e) { /* the next read */ }
+              busy = false; paint();
+            };
+          }
+          const words = said && Date.now() < saidUntil ? said : String((b && b.note) || ''), label = way ? (way.go === 'home' ? "Back to today's games" : 'Show these sats') : '';
+          if (el.words.textContent !== words) el.words.textContent = words;
+          if (el.btn.textContent !== label) el.btn.textContent = label;
+          el.btn.hidden = !label; el.btn.disabled = busy; el.bar.hidden = !busy;
+        }
+      };
+      return paint;
+    })();
     // THE PHRASE'S WALLET IN THIS PAGE (kanban #7016, #7595): a full read it makes anyway leaves the point where the wallet's next place may start. Not with a pocket: this tab's wallet is another one then
     if (!window.ARENA_POCKET && typeof ARENACLIENT !== 'undefined' && ARENACLIENT.useRestorePoints) ARENACLIENT.useRestorePoints({ ...ARENACLIENT.restorePoints({ curve: () => window.ARENA_CURVE }), learnOnly: true });
     // WHAT THE POCKET STILL HOLDS GOES BACK (ruling 14792 point 1): the rest after a lock, a payout or a refund collected into this tab's wallet -
@@ -5205,7 +5240,11 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
         const entry = ARENACLIENT.decodeEntryContract(ARENACLIENT.fromHex(kept.posting)), eid = ARENACLIENT.entryId(entry), got = window.ARENA_KEPT_LOCK(kept.roundIdHex, entry.playerPubkey, kept.nodes);
         if (ARENACLIENT.toHex(eid) !== kept.entryIdHex || !got || got.kept.state === 'refused') throw new Error('this browser no longer holds the lock of that entry');
         ARENACLIENT.bindLockEntry(vault(), { roundId: entry.roundId, playerPubkey: entry.playerPubkey, entryId: eid });   // throws when the lock is another entry's
-        const proof = await window.ARENA_ENTRY_PROOF(entry, kept.sessionKeyPkcs8), lock = got.kept.lock;
+        const lock = got.kept.lock, E = window.ARENA_POCKET_ENTRIES;
+        let proof = await window.ARENA_ENTRY_PROOF(entry, kept.sessionKeyPkcs8);
+        // and its player's signature when its first post had to carry it (kanban #7845): the kept one, else the same bytes signed once more by the key that signs them
+        if (proof) proof += /^([0-9a-f]{128})?$/.test(kept.playerSig ?? '-') ? kept.playerSig : !E ? '' : await Promise.race([
+          E.sign(kept.roundIdHex, kept.order || 0, ARENACLIENT.fromHex(kept.posting), { choice: 'run', keep: { draw: Number(kept.draw) || 0 }, version: kept.version }), sleep(untilMs - Date.now()).then(() => { throw new Error(why); })]);
         let enough; const held = new Promise((go) => { enough = () => go('held'); });
         while (!late()) {
           const sent = await Promise.race([held, sleep(untilMs - Date.now()), ARENACLIENT.submitPick({ entry, nodes: kept.nodes, proof, onSubmitted: () => { took = true; }, fetcher: (u, x) => (late() ? Promise.reject(new Error('too late')) : ask(u, x)),
@@ -5956,6 +5995,17 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
       const five = said.slice(0, 5).sort((a, b) => a.offMs - b.offMs); if (five.length < least || !five.length) return null;
       const lo = five[Math.floor((five.length - 1) / 2)], hi = five[Math.floor(five.length / 2)]; return !full ? lo.offMs : Math.abs(lo.offMs) <= Math.abs(hi.offMs) ? lo : hi;
     };
+    // THE TIME AN ORDER'S END IS SIGNED BY (kanban #7538): one unsigned answer decided it, and with none the device's date alone, so on a wrong clock an order of 60 s lived
+    // minutes or was refused by every seat with its stake already locked. The page's own signed time, else the round's seats sign theirs now; null: not known
+    const orderAheadMs = async (named) => {
+      if (Number.isFinite(window.ARENA_SEATS_AHEAD)) return window.ARENA_SEATS_AHEAD;
+      const ask = async () => { try {
+        const hosters = window.ARENA_HOSTERS_OF({ roundIdHex: named.roundIdHex, committee: await window.ARENA_HOSTED_COMMITTEE(named.roundIdHex, named.round, named.nodes) });
+        const c = await ARENACLIENT.seatsClockOff({ hosters, verify: (s, m, k) => { try { return !!window.ARENA_CURVE.verify(s, m, k); } catch { return false; } }, fetcher: (u, x) => fetch(u, x) });
+        return c ? c.offMs : null;
+      } catch { return null; } };
+      return Promise.race([ask(), new Promise((r) => setTimeout(() => r(null), 5000))]);   // the committee may still be on its way
+    };
     // NOR WITH A CLOCK THE GAME CANNOT PLAY BY (kanban #6901, measured on Next Block v15: a device 26 s slow sends its first mark 26 s late, the seats take none later than
     // 25 s, and the run is signed FORFEIT while the player sees nothing wrong). The live versions are frozen, so the page looks: the round's members sign their time
     // (seatsClockOff), asked when the join starts, beside its other steps, and read right before the money moves. Too few members, or no answer yet: nothing is refused
@@ -6119,11 +6169,18 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
       } catch { return null; }
     };
     // THE PLAYER'S SIGNATURE UNDER AN ENTRY HIS POCKET PAYS FOR (kanban #6149): the wallet frame's, behind the session key's proof (pocket-lobby.js)
+    // from protocol 43 on every paid entry is signed by its player (kanban #7234): here by this tab's own round key, the one the entry names
+    const ownEntrySig = (rid, order, entry) => {
+      const seed = ARENACLIENT.tabSeed({ storage: window.sessionStorage, random: () => null }), want = ARENACLIENT.toHex(entry.playerPubkey);
+      for (const n of [order, ...Array(16).keys()]) { const p = ARENACLIENT.playerFor({ id: entry.roundId }, { seed, curve: window.ARENA_CURVE, order: n });
+        if (ARENACLIENT.toHex(p.pubkey) === want) return ARENACLIENT.toHex(window.ARENA_CURVE.signSchnorr(ARENACLIENT.pocketEntryDigest(ARENACLIENT.entryId(entry)), p.secret)); }
+      return null;
+    };
     window.ARENA_POCKET_ENTRIES = typeof ARENACLIENT !== 'undefined' && ARENACLIENT.pocketEntries
-      ? ARENACLIENT.pocketEntries({ pocket: () => window.ARENA_POCKET, framed: () => window.ARENA_POCKET_FRAMED, session: window.sessionStorage }) : null;
+      ? ARENACLIENT.pocketEntries({ pocket: () => window.ARENA_POCKET, framed: () => window.ARENA_POCKET_FRAMED, session: window.sessionStorage, own: ownEntrySig }) : null;
     const pocketKept = (rid, order, lock, choice) => (window.ARENA_POCKET_ENTRIES && lock ? window.ARENA_POCKET_ENTRIES.kept(rid, order, lock.outpoint, choice) : null);
-    const pocketProof = async (rid, order, entry, proof, made) => (proof && window.ARENA_POCKET_ENTRIES
-      ? proof + await window.ARENA_POCKET_ENTRIES.sign(rid, order, ARENACLIENT.encodeEntryContract(entry), made) : proof);
+    const pocketProof = async (rid, order, entry, proof, made, version) => (proof && window.ARENA_POCKET_ENTRIES
+      ? proof + await window.ARENA_POCKET_ENTRIES.sign(rid, order, ARENACLIENT.encodeEntryContract(entry), { ...made, version: Number(version) }) : proof);
     window.ARENA_ORDER_SESSION_KEY = async function orderSessionKey(seed, roundIdHex, order) {
       const n = new Uint8Array(4); new DataView(n.buffer).setUint32(0, Number(order) >>> 0, false);
       const msg = new Uint8Array([...new TextEncoder().encode('arena/order-session/v1'), ...seed, ...ARENACLIENT.fromHex(roundIdHex), ...n]);
@@ -6731,6 +6788,9 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
       let funding = null;
       let pocketFull = null;   // kanban #7307: what this order's whole need is held against, for the pocket and the last guard before the lock
       if (pays && ARENACLIENT.roundLocks(named.round)) {
+        { const whose = { roundId: ARENACLIENT.fromHex(named.roundIdHex), playerPubkey: player.pubkey };   // kanban #7819: no tab asks for this lock back while this join runs
+          ARENACLIENT.holdJoin(whose, ARENACLIENT.joinOver({ round: named.round, refused: () => (thisJoin ? thisJoin.state === 'refused' : !!window.ARENA_JOIN_REFUSED),
+            entryOf: () => { const r = ARENACLIENT.lockRecordOf(vault(), whose).record; return r && r.entry; } })); }
         // AN EARLIER TRY AT THIS ROUND'S STAKE IS ASKED FOR FIRST (kanban #7782): held, the join goes on with it; refused for good, a new stake; else nothing is paid
         const whoseTry = { roundId: ARENACLIENT.fromHex(named.roundIdHex), playerPubkey: player.pubkey };
         if (ARENACLIENT.stakeInDoubt && ARENACLIENT.stakeInDoubt(vault(), whoseTry)) {
@@ -6929,19 +6989,20 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
             if (have < need) {
               onStep('asking your wallet for this entry\'s stake');
               txStep('-> pocket');
+              const pocketRow = (what) => { const fr = ARENACLIENT.framedRoundOf ? ARENACLIENT.framedRoundOf(window.ARENA_POCKET_FRAMED, named.roundIdHex, player.order || 0) : null;
+                if (fr) { fr[what] = true; try { sessionStorage.setItem('arena.pocket.framed', JSON.stringify(window.ARENA_POCKET_FRAMED)); } catch { /* this visit only */ } } };
               const r = await window.ARENA_POCKET.fund({ contractHex: ARENACLIENT.toHex(ARENACLIENT.encodeRoundContract(named.round)), needMsat: need - have, full: pocketFull, order: player.order || 0,
                 // kanban #6656: the no came while the wallet made the pocket - not taken, so its notes go straight back to the main wallet
                 // kanban #5841: nor for a join that was given up meanwhile; and from here on no sweep takes the pocket back before its lock is made: a minute by
                 // the clock (the one from the press may be over), and as long as this very join goes on (ARENA_POCKET_FOR)
                 receive: async (ecash) => { await hosterWord(named); const no = noHomeFor(named) || clockWrong(named) || (thisJoin && thisJoin.cancelled ? 'this join was given up' : null); if (no) throw new Error(no);
-                  window.ARENA_ORDER_BUSY_UNTIL = Math.max(Number(window.ARENA_ORDER_BUSY_UNTIL) || 0, Date.now() + 60000); window.ARENA_POCKET_FOR = thisJoin ? { join: thisJoin, untilMs: Number(named.round.entryCloseMs) + 15000 } : null; return JSON.parse(await c.receiveEcash(ecash)); } });
+                  window.ARENA_ORDER_BUSY_UNTIL = Math.max(Number(window.ARENA_ORDER_BUSY_UNTIL) || 0, Date.now() + 60000); window.ARENA_POCKET_FOR = thisJoin ? { join: thisJoin, untilMs: Number(named.round.entryCloseMs) + 15000 } : null; pocketRow('ticketed'); return JSON.parse(await c.receiveEcash(ecash)); } });   // noted before the notes are taken: a reload in them leaves an entry a ticket pays for
               txStep('<- pocket');
               console.log('[arena] #4895 pocket for round ' + named.roundIdHex.slice(0, 8) + ': ' + (r.ok ? String(r.amountMsat) + ' msat' : r.why));
               if (!r.ok) throw new Error(r.funded ? ARENACLIENT.pocketPaidBefore(window.sessionStorage, named.roundIdHex, player.order || 0) : r.next ? ARENACLIENT.pocketNext(window.sessionStorage, named.roundIdHex, player.order || 0, r.why) : r.why);
               // the ticket names the round key this entry is made under (frame-signed entries): another key is not this entry's pocket
               if (player.framed && r.player && r.player !== ARENACLIENT.toHex(player.pubkey)) throw new Error('the wallet funded a pocket for another round key');
-              { const fr = ARENACLIENT.framedRoundOf ? ARENACLIENT.framedRoundOf(window.ARENA_POCKET_FRAMED, named.roundIdHex, player.order || 0) : null;   // kanban #6149: a ticket pays this entry
-                if (fr) { fr.funded = true; try { sessionStorage.setItem('arena.pocket.framed', JSON.stringify(window.ARENA_POCKET_FRAMED)); } catch { /* this visit only */ } } }
+              pocketRow('funded');   // kanban #6149: a ticket pays this entry
               window.ARENA_POCKET_ROUNDS = Object.assign(window.ARENA_POCKET_ROUNDS || {}, { [named.roundIdHex]: true });
             }
           }
@@ -7268,10 +7329,16 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
             // kanban #6998: how far the round's seats run ahead of this device, by the close they said with the handout
             const seatsAhead = marketHere && put && Number.isFinite(put.seatCloseAtMs) ? Number(named.round.entryCloseMs) - put.seatCloseAtMs : null;
             if (seatsAhead !== null) named.seatsAheadMs = Math.round(seatsAhead);
+            // kanban #7538: an order with an end needs that time before its stake is locked. Not known: nothing is locked and nothing is placed
+            { const o = seatsAhead === null ? press.chosen : null;
+              if (o && o.limitPrice && Number(o.orderExpiryMs) > 0) { const a = await orderAheadMs(named);
+                if (a === null) { window.ARENA_ORDER_BUSY_UNTIL = 0; window.ARENA_JOIN_REFUSED = 'The nodes did not give their time. Nothing was placed, so buy again'; console.log('[arena] #7538 no lock: no signed time of the seats'); return; }
+                named.seatsAheadMs = Math.round(a); } }
             // kanban #5990: and the market's opening once more, by the close the seats said with the handout: whatever this device's clock says, no lock before it
-            { const early = marketHere && marketHere.periodMs > 0n ? marketNotOpen(named.round, marketHere, { closeAtMs: put && put.seatCloseAtMs }) : null;
+            const closeAtMs = !marketHere ? null : put && Number.isFinite(put.seatCloseAtMs) ? put.seatCloseAtMs : Number.isFinite(named.seatsAheadMs) ? Number(named.round.entryCloseMs) - named.seatsAheadMs : null;   // the time just asked for counts here too (kanban #7538)
+            { const early = marketHere && marketHere.periodMs > 0n ? marketNotOpen(named.round, marketHere, { closeAtMs }) : null;
               if (early) { window.ARENA_ORDER_BUSY_UNTIL = 0; window.ARENA_JOIN_REFUSED = clockSaid(early, seatsAhead); console.log('[arena] #5990 no lock: ' + early); return; } }
-            { const late = marketHere ? marketClosing(named.round, { closeAtMs: put && put.seatCloseAtMs }) : null;
+            { const late = marketHere ? marketClosing(named.round, { closeAtMs }) : null;
               if (late) { window.ARENA_ORDER_BUSY_UNTIL = 0; window.ARENA_JOIN_REFUSED = clockSaid(late, seatsAhead); console.log('[arena] #6902 no lock: ' + late); return; } }
             { const t = window.ARENA_STAKE_TABLE, no = t && t.round === named.roundIdHex ? t.left() : null; if (no) throw new Error(no); }   // kanban #5990: still that table?
             // A JOIN REPLACED BY ANOTHER PLAY BEFORE ITS LOCK makes no lock (the deposit, if any, stays in the player wallet): looked at after the last wait
@@ -7465,7 +7532,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
           onHeld: (n) => { heldNow = Math.max(heldNow, Number(n) || 0); if (madeRow && heldNow > 0) madeRow.held = true; } }) : null;
         try {
           const proof = await window.ARENA_ASKED_STAKE_PROOF(entry, askedStake);   // kanban #4506 (2): with its entry proof (#3824)
-          const signed = await pocketProof(named.roundIdHex, player.order || 0, entry, proof, { choice: askedChoice });   // kanban #6149: and the wallet frame's signature
+          const signed = await pocketProof(named.roundIdHex, player.order || 0, entry, proof, { choice: askedChoice }, named.round.protocolVersion);   // kanban #6149: and the wallet frame's signature
           // kanban #6083: from here on it may stand, whatever is answered - named in the round's record too, so a reload or a second tab knows of it
           if (madeRow) Object.assign(madeRow, { maybe: true, held: false });
           if (commit) { try { const store = window.ARENA_BROWSER_STORE(), rec = ARENACLIENT.handoffRecordOf(store, named.roundIdHex); if (rec && rec.session === askedStake.session) ARENACLIENT.handoffRemember(store, { ...rec, entry: ARENACLIENT.toHex(ARENACLIENT.entryId(entry)) }); } catch { /* the stake still goes */ } }
@@ -7516,7 +7583,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
         try { if (window.ARENA_MADE_ENTRY) window.ARENA_MADE_ENTRY(ARENACLIENT.toHex(ARENACLIENT.entryId(entry))); } catch { /* the move still goes */ }   // kanban #2035
         let proof = null;   // kanban #3824
         try { if (hiddenKeyPkcs8 && typeof window.ARENA_ENTRY_PROOF === 'function') proof = await window.ARENA_ENTRY_PROOF(entry, hiddenKeyPkcs8); } catch { proof = null; }
-        try { proof = await pocketProof(named.roundIdHex, player.order || 0, entry, proof, { choice: 'move:' + hidden.move, keep: { salt: ARENACLIENT.toHex(hidden.salt), key: hiddenKeyPkcs8 } }); }   // kanban #6149
+        try { proof = await pocketProof(named.roundIdHex, player.order || 0, entry, proof, { choice: 'move:' + hidden.move, keep: { salt: ARENACLIENT.toHex(hidden.salt), key: hiddenKeyPkcs8 } }, named.round.protocolVersion); }   // kanban #6149
         catch (e) { forgetUnsent(); window.ARENA_ORDER_BUSY_UNTIL = 0; window.ARENA_JOIN_REFUSED = e.message; return; }
         const all = ARENACLIENT.submitPick({ entry, stakeLock, nodes: named.nodes, onEntries: (x) => entriesIn(x), proof });
         all.then((x) => entriesIn(x), (e) => entriesIn({ entries: [], why: e.message }));
@@ -7579,14 +7646,17 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
       }
       if (joinAs.way === 'pick') {
         const { chosen, choice: pickChoice, priv: sessionPriv = null } = joinAs;
-        // kanban #4901: an order confirmed from a hosted round counts what was left of its life from now, when its entry is made (after the lock)
-        if (chosen.limitPrice && chosen.orderLifeMs && window.ARENA_ORDER_EXPIRY_AT) { chosen.orderExpiryMs = window.ARENA_ORDER_EXPIRY_AT(chosen); chosen.orderLifeMs = 0; }
-        // kanban #6998: with no close said by the seats (a retry with the lock already made, or a handout that named none) they are asked for their time
-        if (chosen.limitPrice && Number(chosen.orderExpiryMs) > 0 && named.seatsAheadMs === undefined) { const a = await seatsAheadMs(named.nodes); if (a !== null) named.seatsAheadMs = Math.round(a); }
         let { sessionPubkey, keyPkcs8: sessionKeyPkcs8 } = joinAs;
         let pickKept = null;   // kanban #6149: the same entry again for the same stake and choice, with its session key
         try { pickKept = await pocketKept(named.roundIdHex, player.order || 0, stakeLock, pickChoice); } catch (e) { refuseEntry(e.message); return; }
         if (pickKept) { sessionPubkey = pickKept.entry.sessionPubkey; sessionKeyPkcs8 = pickKept.keep.key; }
+        // kanban #6998, #7538: with no close said by the seats (a retry with the lock already made, or a handout that named none) they are asked for their signed time, before the
+        // order's life is counted. Only a lock of an earlier try comes here without it. Not known: no order with a guessed end. The next tap is another order with a lock of its own
+        if (chosen.limitPrice && !keptEntry && !pickKept && Number(chosen.orderExpiryMs) > 0 && named.seatsAheadMs === undefined) { const a = await orderAheadMs(named);
+          if (a === null) { refuseEntry('The nodes did not give their time, so your order was not sent. Your earlier stake comes back to your wallet by itself'); console.log('[arena] #7538 order not sent: no signed time of the seats'); return; }
+          named.seatsAheadMs = Math.round(a); }
+        // kanban #4901: an order confirmed from a hosted round counts what was left of its life from now, when its entry is made (after the lock)
+        if (chosen.limitPrice && chosen.orderLifeMs && window.ARENA_ORDER_EXPIRY_AT) { chosen.orderExpiryMs = window.ARENA_ORDER_EXPIRY_AT(chosen); chosen.orderLifeMs = 0; }
         // ITS END IS SIGNED ON THE SEATS' CLOCK (kanban #6998): a seat refuses an entry whose expiry has passed by its own time, after the stake is locked - and a market
         // order lives 60 s, counted here by the device, so on a clock more than a minute slow every order was refused. The tab's own record keeps the device's time
         const orderExpiryMs = BigInt(chosen.orderExpiryMs || 0) + (Number(chosen.orderExpiryMs) > 0 ? BigInt(named.seatsAheadMs || 0) : 0n);
@@ -7639,7 +7709,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
         try { if (typeof window.ARENA_ENTRY_PROOF === 'function' && ARENACLIENT.toHex(entry.sessionPubkey) === ARENACLIENT.toHex(sessionPubkey)) proof = await window.ARENA_ENTRY_PROOF(entry, sessionKeyPkcs8 || sessionPriv); } catch { proof = null; }
         try {   // kanban #6149
           const key = sessionKeyPkcs8 || (sessionPriv && player.framed ? ARENACLIENT.toHex(new Uint8Array(await crypto.subtle.exportKey('pkcs8', sessionPriv))) : null);
-          proof = await pocketProof(named.roundIdHex, player.order || 0, entry, proof, { choice: pickChoice, keep: { key } });
+          proof = await pocketProof(named.roundIdHex, player.order || 0, entry, proof, { choice: pickChoice, keep: { key } }, named.round.protocolVersion);
         } catch (e) { window.ARENA_ORDER_BUSY_UNTIL = 0; window.ARENA_JOIN_REFUSED = e.message; return; }
         // kanban #6087: placed at f + 1 of the seats that run the round, when more than half of them are known by their address here; else at that share of the list
         const placing = { placedSeats: 1 };
@@ -9159,7 +9229,11 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
       const framedOrder = framedPaid ? framedPaid[1].order || 0 : 0;
       const runKept = framedPaid ? await window.ARENA_POCKET_ENTRIES.kept(roundIdHex, framedOrder, entry0.stakeLockOutpoint, 'run') : null;
       if (runKept) draw = Number(runKept.keep.draw) || 0;
-      if (framedPaid) signPlayer = async (m, eid, bytes) => { const s = await window.ARENA_POCKET_ENTRIES.sign(roundIdHex, framedOrder, bytes, { choice: 'run', keep: { draw: draw - 1 } }); return s ? ARENACLIENT.fromHex(s) : null; };
+      if (framedPaid || (!dayPlan && BigInt(round.stakeMsat || 0) > 0n && window.ARENA_POCKET_ENTRIES)) signPlayer = async (m, eid, bytes) => { const s = await window.ARENA_POCKET_ENTRIES.sign(roundIdHex, framedOrder, bytes, { choice: 'run', keep: { draw: draw - 1 }, version: Number(round.protocolVersion) }); return keepSigned(s); };
+      let posting = null;   // the record of the entry that is about to be posted
+      // THE PLAYER'S SIGNATURE KEPT WITH THE ENTRY'S BYTES (kanban #7845), before the first post: posted again after a reload it carries it again, else the
+      // seats refuse it and the stake waits until its lock runs out. '' = it needed none: the wallet frame is not waited for then
+      const keepSigned = (hex, put = keep) => { if (posting) put(posting = { ...posting, playerSig: hex || '' }); return hex ? ARENACLIENT.fromHex(hex) : null; };
       const makeKey = async () => { const k = await window.ARENA_HOSTED_SESSION_KEY(roundIdHex, entryIndex, draw++);
         if (!k) throw new Error('this page cannot make the round\'s session key from the wallet (this tab holds none, or this browser has no Ed25519)');
         return { pair: { privateKey: k.priv }, raw: k.pub, pkcs8: ARENACLIENT.fromHex(k.pkcs8Hex) }; };
@@ -9227,17 +9301,18 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
       // AND A PAID ONE BEFORE IT IS POSTED (kanban #6779): a reload while the post was on its way left the lock with no page that knew its entry. The very same
       // bytes are posted again then (ARENA_ENTRY_AGAIN): a seat that has them answers as it did
       const drawnNow = paidEntry ? await Promise.race([committeeP.catch(() => null), new Promise((r) => setTimeout(() => r(null), 0))]) : null;
-      if (paidEntry && client.stakeLock && clients.length) keep({ ...goingOf(entry), posting: ARENACLIENT.toHex(ARENACLIENT.encodeEntryContract(entry)),
+      if (paidEntry && client.stakeLock && clients.length) keep(posting = { ...goingOf(entry), order: framedOrder, draw: draw - 1, version: Number(round.protocolVersion), posting: ARENACLIENT.toHex(ARENACLIENT.encodeEntryContract(entry)),
+        ...(!window.ARENA_POCKET_ENTRIES || window.ARENA_POCKET_ENTRIES.unsigned(roundIdHex, framedOrder, Number(round.protocolVersion)) ? { playerSig: '' } : {}),   // none to wait for after a reload
         seats: window.ARENA_ENTRY_SEATS ? window.ARENA_ENTRY_SEATS(round, [seated, (drawnNow || []).map((c) => c.node)]) : null });
       const again = (why) => { console.log('[arena] #5990 the day board read ahead was behind (' + why + '): read again'); return window.ARENA_HOSTED_GO(roundIdHex); };   // the kept board is used up
-      // what is known of it for the words and the stake's way back (kanban #6902): out, so not known; refused by the seat it goes in by, so none has it; joined, so it stands
+      // what is known of it for the words and the stake's way back (kanban #6902): out, so not known; refused by every seat it went to, so none has it; joined, so it stands
       const known = (state) => { if (paidEntry && window.ARENA_LOCK_ENTRY) window.ARENA_LOCK_ENTRY(roundIdHex, state, { closeMs: Number(round.entryCloseMs), oneSeat: true }); };
       known('maybe');
       // the lock is handed over for as long as it is waited for below, also past the client's own 120 s (kanban #6902)
       if (paidEntry && client.stakeLock) client.stakeLock.handUntilMs = Math.max(Number(client.stakeLock.handUntilMs) || 0, goingOf(entry).startByMs);
       try { await client.join(entry); } catch (e) {
         if (paidEntry) keep(null);
-        if (/^the node refused the entry/.test(String(e && e.message))) known('no');
+        if (e && e.nowhere && /^the node refused the entry/.test(String(e.message))) known('no');
         if (planAhead && ARENACLIENT.dayBoardStale(e && e.message)) return again(e.message);
         if (!dayPlan || !ARENACLIENT.dayClockRefusal(e && e.message)) throw e;
         console.log('[arena] #5539 day entry refused for the clock (join tick ' + entry.joinTick + '): taken again from the round\'s clock');
@@ -14783,7 +14858,7 @@ if(kept)['click','auxclick'].forEach(function(n){document.addEventListener(n,fun
           const t = (window.ARENA_ORDER_TIMES && window.ARENA_ORDER_TIMES.get(key)) || {};
           const timing = { pressedAt: pressedAt || (window.ARENA_ORDER_PRESSED_AT ? new Date(Date.now() - (performance.now() - window.ARENA_ORDER_PRESSED_AT)).toISOString() : null),
             submittedMs: t.submittedMs ?? null, placedMs: t.placedMs ?? null, lockMs: t.lockMs ?? null, steps, committee,
-            ui: 'build 0.0.58 · UI 1229g', agent: (navigator.userAgent || '').slice(0, 120) };
+            ui: 'build 0.0.58 · UI 1230b', agent: (navigator.userAgent || '').slice(0, 120) };
           const tj = JSON.stringify(timing);
           const msg = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('arena/tx-timing/v1\n' + String(entryIdHex).toLowerCase() + '\n' + tj)));
           // a run's session signs with the game's own signer (the run client's `sign`), an order's and a hidden move's with its kept key
