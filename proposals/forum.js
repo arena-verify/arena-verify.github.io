@@ -358,7 +358,7 @@
 
   fetch(ARENA + 'daily.json').then(function (r) { return r.json(); }).then(function (d) {
     state.nodes = ((d.testnet || {}).node || []);
-    return load(ARENA + 'arena-curve.js?v=8c54ff1fb39cb6f5').then(function () { return load(ARENA + 'arena-client.js?v=1549051bfcd87eb6'); });
+    return load(ARENA + 'arena-curve.js?v=8c54ff1fb39cb6f5').then(function () { return load(ARENA + 'arena-client.js?v=0ff448f0734c7278'); });
     // the key and the reserves are drawn by React too: nothing is drawn before it is here
   }).then(function () { return reactReady; }).then(function () {
     pickKey();
