@@ -12,11 +12,15 @@ this directory only after every file here matches the list that node's signed re
 
 You do not have to trust GitHub Pages: everything the login page needs is in this repository, and it runs from any folder.
 
-**What a copy does today, and what it does not.** Your copy lists the nodes, checks each one's signed release and makes or opens your
-account. It does **not** take you into the lobby of a public node yet: the nodes accept a sign-in only from
-`https://arena-verify.github.io`, so that no foreign site can hand you a wallet, and they answer a copy with "Please sign in again on the
-login page". To play on the public test network, use the official address. A copy is useful today to check the page and the nodes for
-yourself, and to compare the official page with files you have verified.
+**What a copy does.** Opened on your own computer (`http://localhost:...`) it does everything the official page does: it lists the nodes,
+checks each one's signed release, makes or opens your account and takes you into the lobby of a public node. When you log out or are sent
+back, you come back to your copy, not to the official page.
+
+- The node asks you **once** whether you started that login page yourself. Say yes only if you did. If a link brought you there, stop.
+- Chrome asks once whether the node's site may reach devices on your local network. That is your own copy: allow it, or your wallet does not open.
+- Tested in Chrome. **In Safari a copy cannot sign you in yet**; use the official address there.
+- A copy on a web server of your own (`https://your-name...`) checks the nodes and the files, but the public nodes take a sign-in only
+  from the official address or from your own computer, so that no foreign site can hand you a wallet.
 
 ### 1. Download
 
@@ -65,7 +69,8 @@ On your own computer:
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-Then open <http://localhost:8000/login.html?net=testnet>. Opening the file directly (`file://`) is not enough.
+Then open <http://localhost:8000/login.html?net=testnet>. Opening the file directly (`file://`) is not enough. Keep the same port: your
+account is kept for that address, and on another port the copy does not know you. Give the page a port of its own, with nothing else on it.
 
 On your own web server, copy the whole folder and keep three things in mind:
 
@@ -86,5 +91,8 @@ git pull
 
 - **"... did not pass the safety check, so we stopped":** your copy is probably not the page that node runs. Run `git pull`, or wait a few
   minutes after a release.
-- **"Please sign in again on the login page":** you came from a copy. Open <https://arena-verify.github.io/login.html?net=testnet>.
+- **"Please sign in again on the login page":** the node did not take your copy. Check that its address begins with `http://localhost:` or
+  `http://127.0.0.1:`, and that you said yes to the node's question.
+- **The wallet does not open:** allow the local network for the node's address in Chrome's site settings, keep the web server of step 3
+  running, and reload.
 - **Your recovery words** belong only on a page you have checked. Nobody from Bitcoin Arena asks for them.

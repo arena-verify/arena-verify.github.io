@@ -2,8 +2,8 @@
 
 You don't have to trust GitHub. Run your own copy in four steps.
 
-A copy checks the nodes and opens your account, but the public nodes do not take a sign-in from it yet: see "Run your own copy" in
-[README.md](README.md), which also has the full steps.
+On your own computer a copy signs you in at the public nodes like the official page. What it asks once, and what does not work yet (Safari,
+a copy on a web server), is in "Run your own copy" in [README.md](README.md), which also has the full steps.
 
 1. **Download the files**
 
@@ -33,8 +33,7 @@ A copy checks the nodes and opens your account, but the public nodes do not take
    On your computer:
 
    ```
-   python3 -m http.server 8000
+   python3 -m http.server 8000 --bind 127.0.0.1
    ```
 
    then open <http://localhost:8000/login.html?net=testnet>.
-   Or put the folder on your own web server or on IPFS.
