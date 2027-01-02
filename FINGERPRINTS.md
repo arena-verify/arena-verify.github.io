@@ -4,10 +4,10 @@ The SHA-256 of the files a browser loads first from https://arena-verify.github.
 never with a value the page shows. Signed by Bitcoin Arena release key 2 (7ef3d6e6471b36e771da1e6e29432907ef22e35e422e8bf2893d55cec5c4c78e): FINGERPRINTS.md.sigs.
 
 ```
-227d28e699b749f9e5b1a46299e052014f7419aefbd0d26ac9d27e688e2a3b85  login.html
+78a9ee77744a01994ba489ecb768f4a15c717e2a6f9faff4f8ca4122c5020280  login.html
 2446e8f40645d673007740d2669a56ec34caa85c5202612b84b9fe00edbce050  index.html
-d42f3ad792559bbb6011f5bc42da3a95a7b457f2435a453a9623a05a36649ab0  arena-client.js
-367d42b3819d7e5b18e6ad3f4a5c966537d55bbe7421557b528ea55a5ed2b412  wallet.html
+56edef3e65eccca222cfbdca564ea23ac547534ec7e6ce4b8159b6617c500c44  arena-client.js
+0a476fa82fda68eb32145c4139905203134e592b0f7e1425fe58af7aa8c5f335  wallet.html
 ```
 
-Published 2027-01-02T01:32:32Z: page 0201
+Published 2027-01-02T18:58:41Z: page 0105
