@@ -2,6 +2,9 @@
 
 You don't have to trust GitHub. Run your own copy in four steps.
 
+A copy checks the nodes and opens your account, but the public nodes do not take a sign-in from it yet: see "Run your own copy" in
+[README.md](README.md), which also has the full steps.
+
 1. **Download the files**
 
    ```
