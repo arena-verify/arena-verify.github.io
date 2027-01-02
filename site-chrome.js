@@ -26,7 +26,7 @@
   if (!me || document.getElementById('asc-bar')) return;
   // THIS SITE: where the script came from (testnet.bitcoinarena.io live; a test server's own address in a test)
   var site = new URL('/', me.src).href;
-  var STAMP = 'UI 2027.1.0-rc1';
+  var STAMP = 'UI 2027.1.0-rc2-i';
   var LINKS = [['Proposals', site + 'proposals/'], ['Explorer', 'https://explorer.bitcoinarena.io/'], ['Health', site + 'health/'], ['Referral Program', site + 'referral/']];
   var esc = function (s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
   // the page this is, marked in the menu: same host and the path starts with the link's (any page of the explorer is the Explorer)

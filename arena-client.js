@@ -13067,7 +13067,7 @@ function parsedAE(proof, what) {
 }
 const headerOfAE = (chain, txid, proof) => chain.find((h) => provesTransaction(h, txid, proof.branch || [], proof.position | 0)) || null;
 
-function acceptAncestorEndpoint({ chain, transaction, branch, position, update, reaffirm }) {
+function acceptAncestorBond({ chain, transaction, branch, position, reaffirm }) {
   if (!Array.isArray(chain) || !chain.length) return { ok: false, why: 'no chain to prove the bond into' };
   const b = parsedAE({ transaction }, 'bond');
   if (!b.tx) return { ok: false, why: b.why };
@@ -13098,22 +13098,32 @@ function acceptAncestorEndpoint({ chain, transaction, branch, position, update, 
   const payload = commitmentsOf(r.tx).map(readReaffirmationPayload).find((p) => p && sameBytesAE(p.networkPrefix, prefix));
   if (!payload) return { ok: false, why: 'that transaction re-affirms nothing for this network' };
 
-  const u = parsedAE(update, 'advertisement update');
-  if (!u.tx) return { ok: false, why: `an ancestor bond names its endpoint in an update: ${u.why}` };
-  if (!headerOfAE(chain, u.tx.txid, update)) return { ok: false, why: 'the advertisement update is not in any block of that chain' };
-  const read = readAdvertUpdate(u.tx, { network });
-  if (!read.ok) return { ok: false, why: read.why };
-  if (!sameBytesAE(read.bondTxid, b.tx.txid) || read.bondVout !== bondVout) return { ok: false, why: 'the update names another bond' };
-  if (!sameBytesAE(read.nodePubkey, nodePubkey)) return { ok: false, why: 'the update is by another key than the bond\'s' };
-
   return {
-    ok: true, endpoint: read.advert.endpoint, nodePubkey, signature: read.signature, advertId: read.advertId, advert: read.advert,
-    txid: b.tx.txid, bondVout, bondSats: seen.valueSats, header,
+    ok: true, network, nodePubkey, txid: b.tx.txid, bondVout, bondSats: seen.valueSats, header,
     checks: [
       { what: 'the ancestor advertisement the bond commits to', signature: body.signature, message: ancestorAdvertId(body.body), key: nodePubkey },
       { what: 'the re-affirmation', signature: payload.signature,
         message: reaffirmationMessage({ networkId: ANCESTOR_NETWORK_IDS[network], bondTxid: b.tx.txid, bondVout }), key: nodePubkey },
     ],
+  };
+}
+
+function acceptAncestorEndpoint({ chain, transaction, branch, position, update, reaffirm }) {
+  const bond = acceptAncestorBond({ chain, transaction, branch, position, reaffirm });
+  if (!bond.ok) return bond;
+  const { network, nodePubkey, txid, bondVout, bondSats, header, checks } = bond;
+
+  const u = parsedAE(update, 'advertisement update');
+  if (!u.tx) return { ok: false, why: `an ancestor bond names its endpoint in an update: ${u.why}` };
+  if (!headerOfAE(chain, u.tx.txid, update)) return { ok: false, why: 'the advertisement update is not in any block of that chain' };
+  const read = readAdvertUpdate(u.tx, { network });
+  if (!read.ok) return { ok: false, why: read.why };
+  if (!sameBytesAE(read.bondTxid, txid) || read.bondVout !== bondVout) return { ok: false, why: 'the update names another bond' };
+  if (!sameBytesAE(read.nodePubkey, nodePubkey)) return { ok: false, why: 'the update is by another key than the bond\'s' };
+
+  return {
+    ok: true, endpoint: read.advert.endpoint, nodePubkey, signature: read.signature, advertId: read.advertId, advert: read.advert,
+    txid, bondVout, bondSats, header, checks,
   };
 }
 
@@ -14053,11 +14063,9 @@ function readEntryFromEvidence(item, { contract, headers, firstHeight, bond, ver
   let advert, id, ancestor = false, vout, bondSats, ownSigned = false;
   const r = proofOf(item.reaffirm);
   if (r && r.transaction) {
-    const named = [height, (() => { try { return provenAt(headers, firstHeight, parseTransaction(r.transaction).txid, r); } catch { return null; } })(),
-      (() => { const u0 = proofOf(item.update); try { return u0 && u0.transaction ? provenAt(headers, firstHeight, parseTransaction(u0.transaction).txid, u0) : null; } catch { return null; } })()]
+    const named = [height, (() => { try { return provenAt(headers, firstHeight, parseTransaction(r.transaction).txid, r); } catch { return null; } })()]
       .filter((h) => h !== null).map((h) => headers[h - firstHeight]);
-    const carried = acceptAncestorEndpoint({ chain: named, transaction: b.transaction, branch: b.branch, position: b.position,
-      update: proofOf(item.update), reaffirm: r });
+    const carried = acceptAncestorBond({ chain: named, transaction: b.transaction, branch: b.branch, position: b.position, reaffirm: r });
     if (!carried.ok) return { ok: false, why: carried.why };
     for (const c of carried.checks.filter((x) => /re-affirmation/.test(x.what)))
       if (!sig(c.signature, c.message, c.key)) return { ok: false, why: `${c.what} is not signed by the bond's key` };
@@ -14065,10 +14073,9 @@ function readEntryFromEvidence(item, { contract, headers, firstHeight, bond, ver
     if (rHeight === null || rHeight < height || rHeight > contract.censusHeight)
       return { ok: false, why: 'its re-affirmation is not between the bond and the census height' };
     ancestor = true; vout = carried.bondVout;
-    let body = null;
-    for (const w of witnessRunsOf(tx)) { try { body = decodeAncestorAdvert(splitSignedAdvert(w).body); if (body.nodePubkey && sameCC(body.nodePubkey, carried.nodePubkey)) break; body = null; } catch { body = null; } }
-    if (!body) return { ok: false, why: 'the carried bond\'s ancestor body does not read' };
-    ownSigned = bodyIsSigned(committedSigned(tx, { ancestor: true }), verify);
+    const own = committedSigned(tx, { ancestor: true }); const body = own && own.advert;
+    if (!body || !body.nodePubkey || !sameCC(body.nodePubkey, carried.nodePubkey)) return { ok: false, why: 'the carried bond\'s ancestor body does not read' };
+    ownSigned = bodyIsSigned(own, verify);
     advert = body; id = new Uint8Array(32).fill(1);         // the ancestor's id is not a leaf field; it only marks "resolved"
   } else {
     const c = committedSigned(tx);
@@ -14112,7 +14119,8 @@ function readEntryFromEvidence(item, { contract, headers, firstHeight, bond, ver
     const read = readAdvertUpdate(u.transaction, { network });
     if (!read.ok) return { ok: false, why: read.why };
     const uHeight = provenAt(headers, firstHeight, read.txid, u);
-    if (uHeight === null || uHeight < height || uHeight > contract.censusHeight) return { ok: false, why: 'its update is not between the bond and the census height' };
+    const ofThis = sameCC(read.bondTxid, tx.txid) && read.bondVout === vout;
+    if (uHeight === null || ((ofThis || !sumsBonds(contract)) && uHeight < height) || uHeight > contract.censusHeight) return { ok: false, why: 'its update is not between the bond and the census height' };
     if (!sumsBonds(contract) && (!sameCC(read.bondTxid, tx.txid) || read.bondVout !== vout)) return { ok: false, why: 'its update names another bond' };
     if (!sameCC(read.nodePubkey, entry.pubkey) || !sig(read.signature, read.advertId, entry.pubkey)) return { ok: false, why: 'its update is not signed by the bond\'s key' };
     const roles = read.advert.roles || [];
@@ -19878,7 +19886,7 @@ function refusalParts(text) {
   const ofThePress = from([firstChoiceSaid(), firstChoiceSaid(' ').split(':')[0], STILL_PLACED, STAKE_CHECKED, STAKE_OUT, STAKE_UNFINISHED]).includes(at);
   return { reason: ofThePress ? '' : t.slice(0, at).replace(/[\s.:;,-]+$/, ''), stake: dot(t.slice(at).replace(TAP_AGAIN, '.')) };
 }
-const TAP_AGAIN = /[.\s]*\b(?:(?:Tap|Try)(?: PLAY)?|(?:Please|Tap to) try) again(?: to (?:play the next|sit at another) one)?(?:\.(?=\s|$)|$)/g;
+const TAP_AGAIN = /[.\s]*\b(?:(?:(?:Tap|Try)(?: PLAY)?|(?:Please|Tap to) try) again(?: to (?:play the next|sit at another) one)?|Tap to play(?: the next one)?)(?:\.(?=\s|$)|$)/g;   // kanban #8340: "Tap to play" after a sleep too
 const noTapAgain = (text) => (refusalParts(text).stake ? text.replace(TAP_AGAIN, '.') : text);
 
 function lostWords(msat, { back = false, block = 0 } = {}) {
@@ -21180,7 +21188,7 @@ const ASK_SLEPT_MS = 5000;                  // a round that ends this much after
 function federationAnswers(invite, { WebSocketCtor, waitMs = ANSWERS_WAIT_MS, inDoubt = true } = {}) {
   return new Promise((done) => {
     const sockets = [];
-    let timer = null, over = false, answered = 0, failed = 0;
+    let timer = null, over = false, answered = 0, failed = 0, refused = 0;
     const end = (a) => {
       if (over) return; over = true; clearTimeout(timer);
       for (const ws of sockets) { try { ws.close(); } catch { /* not open */ } }
@@ -21193,10 +21201,10 @@ function federationAnswers(invite, { WebSocketCtor, waitMs = ANSWERS_WAIT_MS, in
       const need = urls.length - Math.floor((urls.length - 1) / 3);
       timer = setTimeout(() => end(false), waitMs);
       for (const url of urls) {
-        const ws = new WebSocketCtor(url);
-        sockets.push(ws);
-        let said = false;   // each guardian counts once
+        let ws, said = false;   // each guardian counts once
         const fail = () => { if (said) return; said = true; failed += 1; if (failed > urls.length - need) end(false); };
+        try { ws = new WebSocketCtor(url); } catch { if (++refused > urls.length - need) { end(inDoubt); return; } fail(); continue; }   // an address this page does not open (kanban #5970): one guardian without an answer, no verdict when too many are
+        sockets.push(ws);
         ws.onerror = fail; ws.onclose = fail;
         ws.onopen = () => { try { ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'module_0_recovery_count', params: [{ auth: null, params: null }] })); } catch { fail(); } };
         ws.onmessage = (e) => {
@@ -21232,6 +21240,120 @@ async function askBoth(r, ownInvite) {
   r.askedMs = Date.now();
   if (r.askedMs - from > ANSWERS_WAIT_MS + ASK_SLEPT_MS) return;
   if (other) r.answers = true; else if (own) r.answers = false;
+}
+
+// ---- arena-client/src/given-up-join.js
+const joinTurns = new Set();
+const joinsKept = new WeakMap();   // what an open finds kept -> its turn
+const joinsLost = new Map();       // store key -> joins in a row given up at 'online'
+const JOIN_GIVE_UP_MS = [10000, 40000, 120000];   // from the first 'online' after the join began: a slow line must get one through
+const LOOK_AGAIN_MS = 5000, QUIET_MS = 10000;
+let pageLine = null;   // the page's word on its line (online-again.js); none: every join begins at once
+function setLine(l) { pageLine = l; }
+
+function joinTurn(store, waitMs, refused, name) {
+  let cut = false, ended = false, steps = false, at = null, give, armed = null, left = null;
+  const sees = (k) => { if (/^a1/i.test(String(k))) steps = true; };
+  const given = new Promise((_, no) => { give = no; }); given.catch(() => {});
+  const turn = {
+    store: { ...store, isCut: () => cut,
+      entries() { if (cut) return '[]'; const text = store.entries(); for (const [k] of JSON.parse(text)) sees(k); return text; },
+      put(k, v) { if (cut) return; sees(k); store.put(k, v); },
+      remove(k) { if (!cut) store.remove(k); } },
+    runs: () => !ended && !cut,
+    giveUp(why = refused(false)) {
+      if (ended || cut || steps) return false;
+      cut = true; joinTurns.delete(turn); give(why); return true;
+    },
+    forget(drop) {
+      if (turn.giveUp(Object.assign(new Error('this wallet was put away while it was opening - open it again'), { forgotten: true })) || !turn.runs()) return false;
+      left = drop; return true;
+    },
+    wanted() { left = null; },
+    arm(wait, skips, then, alive = null) {
+      if (armed || at === null) return;
+      const mine = armed = {};
+      const lost = joinsLost.get(name) || 0, first = JOIN_GIVE_UP_MS[Math.min(lost, JOIN_GIVE_UP_MS.length - 1)];
+      const gone = () => { joinsLost.set(name, lost + 1); then(); };
+      if (!alive) {
+        wait(() => {
+          if (armed !== mine) return;
+          armed = null;
+          if (!skips() && turn.giveUp()) gone();
+        }, first);
+        return;
+      }
+      let had = alive(), ran = 0, quiet = 0;
+      const look = () => {
+        if (armed !== mine) return;
+        ran += LOOK_AGAIN_MS;
+        const now = alive(); quiet = now === had ? quiet + LOOK_AGAIN_MS : 0; had = now;
+        if (ran >= first && quiet >= QUIET_MS && !skips()) {
+          const why = refused(false);
+          why.emptyCut = () => {
+            const rows = JSON.parse(store.entries());
+            if (rows.some(([k]) => /^a1/i.test(k))) return;
+            for (const [k] of rows) store.remove(k);
+          };
+          if (turn.giveUp(why)) { armed = null; gone(); return; }
+        }
+        if (turn.runs()) wait(look, LOOK_AGAIN_MS); else armed = null;
+      };
+      wait(look, LOOK_AGAIN_MS);
+    },
+    hold() { armed = null; },
+    async run(join) {
+      joinTurns.add(turn);
+      try {
+        if (pageLine && !pageLine.up()) await pageLine.wait(() => cut);
+        if (cut) throw refused(false);
+        at = Date.now();
+        const client = await join(turn.store);
+        if (cut) { try { client.free(); } catch { /* freed with the page */ } throw refused(false); }
+        joinsLost.delete(name);
+        if (left) left();
+        return client;
+      } catch (e) {
+        if (!steps) cut = true;   // failed by itself: what its lock client left running writes nothing beside the next one
+        throw e;
+      } finally { ended = true; joinTurns.delete(turn); }
+    },
+    wait(opening) {
+      let timer = null;
+      const over = new Promise((_, no) => { timer = setTimeout(() => { if (!turn.giveUp()) no(refused(true)); }, waitMs); });
+      return Promise.race([opening, given, over]).finally(() => clearTimeout(timer));
+    },
+    keep(map, key, opening, joining) {
+      map.set(key, joining); joinsKept.set(joining, turn);
+      joining.catch(() => {
+        if (map.get(key) !== joining) return;
+        if (turn.runs()) turn.keep(map, key, opening, turn.wait(opening)); else map.delete(key);
+      });
+    },
+  };
+  return turn;
+}
+
+function joinWanted(kept) { const t = joinsKept.get(kept); if (t) t.wanted(); }
+
+function giveUpJoins(wait, skips, then, alive = null) { for (const t of joinTurns) t.arm(wait, skips, then, alive); }
+function holdJoins() { for (const t of joinTurns) t.hold(); }
+
+// ---- arena-client/src/relock-look.js
+
+async function relockRefusal({ owner, need, deadline, stillWanted, waitMs, pollMs }) {
+  const waitUntil = Math.min(deadline, Date.now() + waitMs);
+  let held = 0n;
+  for (;;) {
+    try { held = BigInt(await owner.balanceMsat()); } catch { held = 0n; }
+    if (need !== null && held >= need) break;
+    if (Date.now() + pollMs >= waitUntil) break;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  if (need === null || held < need) return `and after it the player wallet held ${held} msat of the ${need} msat this round's locks need`;
+  if (Date.now() >= deadline) return 'and after it the entry had closed';
+  if (stillWanted) try { stillWanted(); } catch (e) { return String((e && e.message) || e); }
+  return '';
 }
 
 // ---- arena-client/src/page-lock.js
@@ -21837,13 +21959,13 @@ function recoveryCheckpoint(keyHex, valueHex) {
 }
 let restoreRelay = null;
 function useRestorePoints(b) { restoreRelay = b && typeof b.load === 'function' && typeof b.save === 'function' ? b : null; }
-const POINT_ROWS = Object.freeze(['point', 'pointasked', 'pointread', 'pointbegan', 'fullread']);
+const POINT_ROWS = Object.freeze(['point', 'pointasked', 'pointread', 'pointbegan', 'fullread', 'pointdue']);
 const pointRow = (name, federationId, secret) => `arena.wallet.${name}.${toHex(federationId).slice(0, 16)}.${toHex(sha256(secret)).slice(0, 16)}`;
 const heardOf = (named) => restoreRelay.load(named).catch(() => ({ heard: false, point: null }));
 const readRow = (t) => { try { const j = JSON.parse(t); return j && Number.isSafeInteger(j.g) && Number.isSafeInteger(j.rules) ? { full: j.full === true, g: j.g, rules: j.rules, n: Number.isSafeInteger(j.n) ? j.n : 0 } : null; } catch { return null; } };
 const pointEnds = new Map();   // the reads that ended and are still being written down, by the wallet's row
 function askFullRead(storage, seed, federationId) { storage.setItem(pointRow('fullread', federationId, walletSecretFor(seed, federationId)), '1'); }
-async function readAgainDue(storage, seed, federationId, { now = () => Date.now(), bad = undefined } = {}) {
+async function readAgainDue(storage, seed, federationId, { now = () => Date.now(), bad = undefined, unheard = undefined } = {}) {
   if (!restoreRelay) return false;
   const secret = walletSecretFor(seed, federationId), named = { secret, federation: toHex(federationId) }, askedRow = pointRow('pointasked', federationId, secret), readKey = pointRow('pointread', federationId, secret);
   await pointEnds.get(readKey);
@@ -21851,10 +21973,10 @@ async function readAgainDue(storage, seed, federationId, { now = () => Date.now(
   if (!rulesGood(read.rules, bad)) return true;
   if (now() - Number(storage.getItem(askedRow) || 0) < 86_400_000) return false;
   const own = pointOfText(storage.getItem(pointRow('point', federationId, secret)), bad), got = await heardOf(named);
-  if (!got.heard) return false;
+  if (!got.heard) { unheard?.(); return false; }
   const told = !own || furtherPoint(got.point, own) !== own || await restoreRelay.save({ ...named, point: own }).catch(() => false);
   if (told) storage.setItem(askedRow, String(now()));
-  return !!got.point && got.point.g > read.g;
+  return !!got.point && read.rules > 0 && got.point.g > read.g;
 }
 async function keepFirstPoint(storage, seed, federationId, n) {
   if (!restoreRelay || !storage || !Number.isSafeInteger(n) || n <= 0) return false;
@@ -21914,7 +22036,7 @@ const joinedEmpty = (storage, federationId, secret) => {
 const ecashOut = (storage, fed16) => storageKeys(storage).some((k) => {
   const [, kind] = /^arena\.ecash\.(pending|exchange)\./.exec(k) || []; if (!kind) return false;
   let r = null; try { r = JSON.parse(storage.getItem(k)); } catch { /* counts */ }
-  if (r && (r.state === 'short' || r.state === 'refused' || r.look)) return false;
+  if (r && (r.state === 'short' || r.state === 'refused' || r.look || r.backReadAtMs || r.quiet)) return false;
   const of = r ? [r.fed, ...(kind === 'exchange' ? [r.from, r.to] : [])].filter((x) => /^[0-9a-f]{16,}$/i.test(String(x))).map((x) => String(x).toLowerCase().slice(0, 16)) : [];
   return !of.length || of.includes(fed16);
 });
@@ -21965,7 +22087,7 @@ function readFromPoint(storage, seed, federationId) { const r = readRow(storage.
 async function readWholeWallet(client, { storage, seed, federationId, idle = () => true }) {
   const why = !client || typeof client.recoverAfresh !== 'function' ? 'this browser cannot read it back' : pocketWaits(storage, seed, federationId); if (why) throw notReadNow(why);
   const secret = walletSecretFor(seed, federationId), m = pocketMark(storage); storage.removeItem(healRow('pocketpoint', federationId, secret));
-  if (restoreRelay && !restoreRelay.learnOnly) askFullRead(storage, seed, federationId);   // kanban #8375: else it would start at the point that may be the faulty one
+  if (restoreRelay && (!restoreRelay.learnOnly || restoreRelay.starts)) askFullRead(storage, seed, federationId);   // kanban #8375: else it would start at the point that may be the faulty one
   await client.recoverAfresh({ idle, rounds: false }); try { if (m !== null) storage.setItem(healRow('pocketwhole', federationId, secret), m); } catch { /* offered again */ }
 }
 function readBackOwed(storage, seed) {
@@ -22073,8 +22195,9 @@ const phraseWallets = new Map();
 function forgetPhraseWallets(seedHex) {
   const k = String(seedHex || '').toLowerCase().slice(0, 16);
   const list = phraseWallets.get(k) || [];
-  for (const { map, key, drop } of list) { if (drop) drop(); else map.delete(key); }
-  phraseWallets.delete(k);
+  const stay = list.filter(({ map, key, turn }) => turn && turn.forget(() => map.delete(key)));   // kanban #8889: its join is given up; one with a running step stays kept
+  for (const { map, key, drop } of list) { if (drop) drop(); else if (!stay.some((s) => s.map === map && s.key === key)) map.delete(key); }
+  if (stay.length) phraseWallets.set(k, stay); else phraseWallets.delete(k);
   return list.length;
 }
 async function readEndedFirst(before, seed, joinWaitMs) {
@@ -22119,12 +22242,13 @@ async function openPlayerWallet({ federationId, invite, seed, LockClient, storag
     }
   }
   if (open && open.has(key)) {
-    const kept = open.get(key);
+    const kept = open.get(key); joinWanted(kept);
     const said = setTimeout(() => onStep(`the player wallet is still opening (over ${Math.round(openWaitMs / 1000)} s) - one wallet, waited for`), openWaitMs);
     if (said.unref) said.unref();
     try { const v = await kept; onStep('the player wallet is open'); return v; }
     catch (e) {
-      if (open.get(key) === kept) open.delete(key);
+      if (e && (e.stillOpening || e.forgotten)) throw e;   // kanban #6959: refused and running on in its store, or its phrase forgotten (#8889): no other join
+      if (open.get(key) === kept) open.delete(key); else if (open.has(key)) return openPlayerWallet({ federationId, invite, seed, LockClient, storage, onStep, openWaitMs, joinWaitMs, ancestor });   // another that waited has begun it
       onStep(`the player wallet did not open (${e && e.message ? e.message : e}) - joining the federation again`);
     } finally { clearTimeout(said); }
   }
@@ -22190,7 +22314,7 @@ async function openPlayerWallet({ federationId, invite, seed, LockClient, storag
   const learned = (st) => (keeps ? { ...st, put(k, v) { st.put(k, v); if (learn(k, v)) tellBegan(); } } : st);
   const plan = async () => {
     const full = storage.getItem(rowOf('fullread')) !== null, best = furtherPoint(pointOfText(storage.getItem(rowOf('point'))), (await heardOf(named)).point);
-    const from = !full && !restoreRelay.learnOnly && best && best.n > 0 && typeof LockClient.recoverFromPoint === 'function' ? best : null;
+    const from = !full && (!restoreRelay.learnOnly || restoreRelay.starts) && best && best.n > 0 && typeof LockClient.recoverFromPoint === 'function' ? best : null;
     return { from, began: { full, g: best ? best.g : 0, rules: from ? from.rules : 0, n: from ? from.n : 0 } };
   };
   const readEnded = async (b, c, one) => {
@@ -22225,7 +22349,6 @@ async function openPlayerWallet({ federationId, invite, seed, LockClient, storag
     if (pct !== null && pct >= saidAt + 5) { saidAt = pct; onStep(`the player wallet is being recovered from the federation: ${pct} % read`); }
   } } : st);
   if (heavy && !ancestor) recoveries.set(`${toHex(round.federationId)}:${toHex(sha256(secret)).slice(0, 16)}`, progress);
-  let timer = null;
   const enter = async (inv, st = store, how = recover ? LockClient.recover : LockClient.join) => {
     const args = [inv, toHex(round.federationId), toHex(secret), learned(watched(st))];
     const p = how === LockClient.recover && !ancestor && storage && typeof LockClient.recoverFromPoint === 'function' ? pointOfText(storage.getItem(pointFrom)) : null;   // kanban #7593: also begun again on a later page
@@ -22244,7 +22367,7 @@ async function openPlayerWallet({ federationId, invite, seed, LockClient, storag
   };
   const joinOnce = (st = store, how = undefined) => enter(invite, st, how).catch((e) => {
     const whole = /download client config/i.test(String((e && e.message) || e)) ? wholeInvite(invite) : null;
-    if (!whole) throw e;
+    if (!whole || (st.isCut && st.isCut())) throw e;
     onStep('one of the federation\'s guardians did not answer - reading its configuration from the others');
     return enter(whole, st, how);
   });
@@ -22297,23 +22420,18 @@ async function openPlayerWallet({ federationId, invite, seed, LockClient, storag
     return { client: c, store: st };
   } : null;
   noteInvite(invite);
-  const opening = (heavy ? oneRecoveryAtATime(() => joinOnce(), progress, storage, seed) : joinOnce()).then((c) => (storage ? freshWallet(c, store, reopen, onStep, recoverAfresh, storage.getItem(elsewhereKey) !== null, () => readBacksOf(storage, walletName(round.federationId, secret))) : c));
+  const turn = heavy ? null : joinTurn(store, joinWaitMs, (stillOpening) => Object.assign(notOpenedIn(joinWaitMs, false), { stillOpening }), key);   // kanban #6959: given up, it writes nothing more
+  const opening = (heavy ? oneRecoveryAtATime(() => joinOnce(), progress, storage, seed) : turn.run(joinOnce)).then((c) => (storage ? freshWallet(c, store, reopen, onStep, recoverAfresh, storage.getItem(elsewhereKey) !== null, () => readBacksOf(storage, walletName(round.federationId, secret))) : c));
   if (heavy && storage) opening.then(() => { try { noLongerOwed(); } catch { /* opened as a recovery again: cheap once it is done */ } }, () => {});
   if (heavy) holdStore(storage, key, opening, progress);
-  const joining = heavy ? untilStandstill(opening, joinWaitMs, progress) : Promise.race([
-    opening,
-    new Promise((_, no) => { timer = setTimeout(() => no(notOpenedIn(joinWaitMs, false)), joinWaitMs); }),
-  ]).finally(() => clearTimeout(timer));
+  const joining = heavy ? untilStandstill(opening, joinWaitMs, progress) : turn.wait(opening);
   joining.then((c) => noteClientFederation(c, toHex(round.federationId)), () => {});
   if (storage && (recover || !marked)) joining.then(() => { try { storage.setItem(recoveredKey, '1'); } catch { /* recovered again on the next open */ } }, () => {});
   joining.then((c) => { try { feedTweaks(c); } catch { /* the lock client grinds its own */ } }, () => {});
   if (byStore) {
     const m = open || new Map(); if (!open) byStore.set(storage, m);
-    const entry = heavy ? opening : joining;
-    if (heavy) stillRecovering.set(opening, progress);
-    m.set(key, entry);
-    entry.catch(() => { if (m.get(key) === entry) m.delete(key); });
-    if (seed instanceof Uint8Array) { const ph = toHex(seed).slice(0, 16); if (!phraseWallets.has(ph)) phraseWallets.set(ph, []); phraseWallets.get(ph).push({ map: m, key }); }
+    if (heavy) { stillRecovering.set(opening, progress); m.set(key, opening); opening.catch(() => { if (m.get(key) === opening) m.delete(key); }); } else turn.keep(m, key, opening, joining);
+    if (seed instanceof Uint8Array) { const ph = toHex(seed).slice(0, 16); if (!phraseWallets.has(ph)) phraseWallets.set(ph, []); phraseWallets.get(ph).push({ map: m, key, turn }); }
   }
   return joining;
 }
@@ -23006,7 +23124,7 @@ async function lockStake(ask = {}) {
 }
 async function lockStakeNow({ round, roundId, invite, seed, stake, claimKey, playerPubkey, LockClient,
   storage, donationMsat = 0n, donationRecipients = null, onStep = () => {}, seating = null, onSubmitted = () => {}, onSubmitting = () => {}, submitTag = '',
-  onRelocking = () => {}, relockUntilMs = undefined } = {}) {
+  onRelocking = () => {}, relockUntilMs = undefined, stillWanted = null } = {}) {
   paysIntoALock(round, invite, LockClient);
   if (!stake || namesNothing(stake.stakePoint)) throw new Error('a lock is to the stake\'s point, and this stake names none');
   if (namedClaims(round)) return lockArenaStake({ round, roundId, invite, seed, stake, playerPubkey, LockClient, storage, donationMsat, donationRecipients, onStep, seating, onSubmitted, onSubmitting, submitTag });
@@ -23078,16 +23196,9 @@ async function lockStakeNow({ round, roundId, invite, seed, stake, claimKey, pla
       tries += 1;
       onStep(`the federation counts a note this wallet kept as spent - the wallet drops it and locks again (${tries} of ${RELOCK_TRIES})`);
       console.log(`[arena] #3665 lock ${cur.submitted.txid.slice(0, 16)} refused (${String(early.message || early).slice(0, 120)}): relock ${tries}`);
-      const waitUntil = Math.min(deadline, Date.now() + RELOCK_WAIT_MS);
-      let held = 0n;
-      for (;;) {
-        try { held = BigInt(await owner.balanceMsat()); } catch { held = 0n; }
-        if (n.need !== null && held >= n.need) break;
-        if (Date.now() + RELOCK_POLL_MS >= waitUntil) break;
-        await new Promise((r) => setTimeout(r, RELOCK_POLL_MS));
-      }
-      if (n.need === null || held < n.need) {
-        acc = Promise.reject(new Error(`${early.message || early} - and after it the player wallet held ${held} msat of the ${n.need} msat this round's locks need`));
+      const no = await relockRefusal({ owner, need: n.need, deadline, stillWanted, waitMs: RELOCK_WAIT_MS, pollMs: RELOCK_POLL_MS });   // relock-look.js
+      if (no) {
+        acc = Promise.reject(new Error(`${early.message || early} - ${no}`));
         acc.catch(() => {});
         break;
       }
@@ -23900,6 +24011,7 @@ async function keptLockStake(ask) {
     let made, asked = null;
     try {
       made = await lockStakeNow({ ...ask, submitTag, onSubmitting: (client = null) => {
+        if (ask.stillWanted) ask.stillWanted();   // kanban #8340: the page's last look, before the intent says submitting - a throw submits nothing
         const r = readJson(storage, iKey);
         if (!r || r.submitTag !== submitTag) throw new Error('the stake lock\'s intent is gone from this browser: nothing is submitted');
         asked = client;
@@ -31864,7 +31976,7 @@ function agrees(mine, theirs, what) {
 const MARK_INPUT_WAIT_MS = 10000;
 
 const FEED_WINDOW = 32;
-const HOME_WINDOW = 8;
+const HOME_WINDOW = 32, HOME_PIPE = 64, HOLD_MS = 1000, FINISH_HOLD_MS = 250;
 const BEHIND_ANSWER = 'error the home seat is still being fed the batches it missed';
 async function postEntry(url, body, { fetcher = (...a) => fetch(...a), tries = 16, waitMs = 500, answerMs = ENTRY_ANSWER_MS, headers = null } = {}) {
   for (let n = 0; ; n++) {
@@ -31886,6 +31998,8 @@ const BIND_WITHIN_MS = 5000;
 const nodeSaid = (text) => (text.startsWith(CLOSED) ? `error ${text}` : text);
 
 const BATCH_ANSWER_MS = 5000;
+
+const HOME_SOON_MS = 1500, HOME_SLOW_MS = 3000, HOME_SPARE_MS = 500;
 
 const PEER_ANSWER_MS = BATCH_ANSWER_MS;
 
@@ -32181,6 +32295,8 @@ class Client {
     this.marking = null;
     this.said = [];
     this.batchAnswerMs = BATCH_ANSWER_MS;
+    this.homeQuiet = false;       // the home seat gave no answer to the last batch it was asked: the others do not wait for it (kanban #8607)
+    this.homeTookMs = 0;          // how long its last answer to a batch took, when that was at most HOME_SLOW_MS
     this.batchesUnanswered = 0;   // batches the home node did not answer within batchAnswerMs (kanban #3170, #3172)
     this.peerAnswerMs = PEER_ANSWER_MS;
     this.peersUnanswered = 0;     // peer links dropped for a batch unanswered within peerAnswerMs (kanban #3214)
@@ -32777,7 +32893,7 @@ class Client {
 
   #inputsAt(base) {
     if (base !== this.base) return this.peerFeed(base).ticks;
-    if (this.homeHolds > 0) return this.published[this.homeHolds - 1].through;
+    if (this.homeHolds > 0) return this.published[Math.min(this.homeHolds, this.published.length) - 1].through;
     return this.published.length ? 0 : this.nextTick;
   }
 
@@ -33055,6 +33171,17 @@ class Client {
 
   #homeDown() { return !this.sock || this.sock.readyState !== 1; }
 
+  #homeSoon() {
+    if (!this.peers.length || !this.published.length || toHex(this.head) === toHex(NO_PREVIOUS)) return null;
+    return Math.min(this.batchAnswerMs, Math.max(HOME_SOON_MS, this.homeTookMs + HOME_SPARE_MS));
+  }
+
+  async #saidBy(work, until) {
+    if (until === null) return work;
+    let timer; const ms = Math.max(0, until - Date.now()), late = new Promise((ok) => { timer = setTimeout(() => ok(`error the node did not answer the batch in time (${ms} ms)`), ms); });
+    try { return await Promise.race([work, late]); } finally { clearTimeout(timer); }
+  }
+
   async #within(work, ms) {
     let timer; const late = new Promise((ok) => { timer = setTimeout(ok, ms); });
     try { await Promise.race([Promise.resolve(work).catch(() => false), late]); } finally { clearTimeout(timer); }
@@ -33065,14 +33192,18 @@ class Client {
     return a === 'error there is no socket' && this.#homeDown() ? `${CLOSED}there is no socket to this client's own node` : a;
   }
 
-  #sendWithin(message, ms) {
+  #sendWithin(message, ms, onLate = null) {
     const before = this.said.length;
     const sent = this.send(message);
     const waiter = this.said.length > before ? this.said[this.said.length - 1] : null;
     let timer;
     const late = new Promise((r) => { timer = setTimeout(() => {
       const i = waiter ? this.said.indexOf(waiter) : -1;
-      if (i >= 0) this.said.splice(i, 1);
+      if (i >= 0 && this.peers.length) this.said[i] = (a) => { if (onLate) onLate(a); };
+      else if (i >= 0) {
+        this.said.splice(i, 1);
+        if (onLate) setTimeout(() => onLate(`${CLOSED}the node left the frame out`), 0);
+      }
       this.batchesUnanswered++;
       r(`error the node did not answer the batch within ${ms} ms`);
     }, ms); });
@@ -33243,24 +33374,126 @@ class Client {
     return this.#batchFrame(b, bytes);
   }
 
+  #homePump() {
+    if (this.#homeDown()) return;
+    let p = this.pipe;
+    if (!p || p.sock !== this.sock) p = this.pipe = { sock: this.sock, sent: this.homeHolds, due: 0, took: true };
+    if (!p.due || p.sent < this.homeHolds) p.sent = this.homeHolds;
+    for (const o = this.homeOffer; p.due < (p.took ? HOME_PIPE : 1);) {
+      const i = p.sent, one = this.published[i] || (o && o.at === i ? o : null);
+      if (!one) return;
+      p.sent++; p.due++;
+      const asked = Date.now();
+      const got = (a) => {
+        p.due--;
+        const now = this.homeOffer, offer = now && now.at === i && now.bytes === one.bytes ? now : null;
+        if (this.pipe !== p) return;
+        if (typeof a === 'string' && /^[0-9]+$/.test(a)) {
+          if (this.homeHolds === i && ((this.published[i] && this.published[i].bytes === one.bytes) || offer)) { this.homeHolds++; if (!offer) { this.homeCaughtUp++; const m = this.marks.get(toHex(this.head)); if (m && this.markFeed(this.base).at !== m.key) this.#feedMarks(this.base, m); } }
+          p.took = true; this.homeQuiet = false;
+          if (Date.now() - asked <= HOME_SLOW_MS) this.homeTookMs = Date.now() - asked;
+          if (offer) offer.ok(a);
+          this.#homePump();
+        } else {
+          p.took = false; p.sent = Math.min(p.sent, i);
+          if (offer) offer.ok(a);
+        }
+      };
+      this.#sendWithin(one.bytes, this.batchAnswerMs, got).then((a) => {
+        if (unheard(a) && !a.startsWith(CLOSED)) { p.took = false; this.homeQuiet = true; } else got(a);
+      });
+    }
+  }
+
+  #alonePeers() {
+    return new Map(this.peers.map((x) => [x, this.peerFeed(x).entryBackoffUntil]).filter(([, t]) => t && this.now() < t));
+  }
+
+  #noneReached(alone) {
+    const away = this.peers.some((x) => String(this.peerFeed(x).why).startsWith(CLOSED));
+    return !this.peers.some((x) => { const f = this.peerFeed(x); return f.why && !f.why.startsWith(CLOSED) && !(away && alone.get(x) === f.entryBackoffUntil); });
+  }
+
+  #mayStillTake() {
+    const size = this.peers.length + 1, need = size <= 2 ? size : Math.min(RECEIPTS_FOR_LIVE, size);
+    const why = this.peers.map((x) => String(this.peerFeed(x).why || ''));
+    const refused = why.filter((w) => w && !w.startsWith(CLOSED) && !unheard(w) && !w.startsWith(`error ${STAKE_NOT_SEEN}`)).length;
+    return { away: this.peers.some((x) => { const f = this.peerFeed(x); return !!f.down && String(f.why).startsWith(CLOSED); }), spare: refused <= size - need };
+  }
+
+  async #offer(b, bytes, resuming) {
+    const began = Date.now(), at = this.published.length, through = b.firstTick + b.ticks.length, isCount = (a) => typeof a === 'string' && /^[0-9]+$/.test(a);
+    let o = this.homeOffer;
+    const before = !!(o && o.bytes === bytes && o.at === at);
+    const alone = this.#alonePeers();
+    if (!before || (o.said !== null && !isCount(o.said))) {
+      o = this.homeOffer = { at, bytes, through, said: null }; o.heard = new Promise((ok) => { o.ok = (a) => { o.said = a; ok(a); }; });
+    }
+    const first = !before && !resuming && !this.homeQuiet && this.homeHolds === at && !this.#homeDown();
+    if (!resuming) this.#homePump();
+    if (first) await this.#saidBy(o.heard, Date.now() + this.#homeSoon());
+    const moved = () => { this.homeOffer = null; this.batchHead = batchId(b); this.nextTick = through; this.inputHeads.push({ through, id: this.batchHead }); };
+    const own = () => {
+      moved(); this.homeRefusedWhy = null;
+      this.published.push({ bytes, through }); this.pumpPeers(); this.#wakeMarks();
+      return { batch: b, bytes, answer: o.said, accepted: Number(o.said) || b.ticks.length };
+    };
+    if (isCount(o.said)) return own();
+    const no = () => (o.said !== null && !isCount(o.said) && !(typeof o.said === 'string' && o.said.startsWith(CLOSED)) ? o.said : null);
+    if (no() !== null && !resuming) this.#homeForged(b.roundId, b.entryId).catch(() => { /* names a fault */ });
+    const carried = await this.#carriedByPeers(bytes, through);
+    if (carried === true) {
+      moved(); this.homeRefusals = (this.homeRefusals || 0) + 1;
+      if (no() !== null) this.homeRefusedWhy = String(no());
+      this.#wakeMarks(); if (!this.resuming || this.counted) this.#homePump();
+      return { batch: b, bytes, answer: 'carried', accepted: b.ticks.length, homeRefused: this.homeRefusedWhy || BEHIND_ANSWER };
+    }
+    if (isCount(o.said)) return own();
+    if (carried) return { batch: b, bytes, answer: carried, idle: Date.now() - began < HOLD_MS };
+    const word = this.peers.map((x) => this.peerFeed(x).why).find((w) => w && !w.startsWith(CLOSED));
+    if (no() === null && word && !this.#homeDown()) await this.#saidBy(o.heard, Date.now() + HOLD_MS);
+    if (isCount(o.said)) return own();
+    if (no() !== null && !resuming) return { batch: b, bytes, answer: no() };
+    this.nobodyReached = this.#noneReached(alone);
+    return { batch: b, bytes, answer: `${CLOSED}held: the own node has not answered yet${word ? `, another said: ${word}` : ''}`, idle: Date.now() - began < HOLD_MS };
+  }
+
+  #holdPause() {
+    const o = this.homeOffer;
+    return this.heldPause || (this.heldPause = this.#saidBy(o && o.said === null ? o.heard : new Promise(() => {}), Date.now() + HOLD_MS).then(() => { this.heldPause = null; }));
+  }
+
   async #batchFrame(b, bytes) {
     const { roundId, entryId, ticks } = b;
     this.signedFrames.set(toHex(batchId(b)), bytes);
     const resuming = !!(this.resuming && this.peers.length);
-    const aside = !resuming && this.peers.length > 0 && this.published.length - this.homeHolds > 1;
+    if (this.#homeSoon() !== null) return this.#offer(b, bytes, resuming);
+    const lacks = this.published.length - this.homeHolds;
+    const aside = !resuming && this.peers.length > 0 && (lacks > 1 || (this.homeQuiet && (lacks > 0 || !!this.homeFeeding)));
     if (aside) this.#homeCatchUp().catch(() => { /* the next batch asks again */ });
     const behind = resuming ? RESUMING_ANSWER : aside ? this.homeRefusedWhy || BEHIND_ANSWER : await this.#homeCatchUp();
     const homeGone = this.#homeDown();
-    const answer = behind !== null ? behind : await this.#sendWithin(bytes, this.batchAnswerMs);
+    const asked = Date.now(), sent = behind === null ? this.#sendWithin(bytes, this.batchAnswerMs) : null;
+    let answer = sent ? await sent : behind;
+    if (sent) sent.then((a) => { const ms = Date.now() - asked; if (!unheard(a) && ms <= HOME_SLOW_MS) this.homeTookMs = ms; });
 
-    if (typeof answer !== 'string' || !/^[0-9]+$/.test(answer)) {
+    refused: if (typeof answer !== 'string' || !/^[0-9]+$/.test(answer)) {
       const closed = typeof answer === 'string' && answer.startsWith(CLOSED);
       if (this.peers.length && !closed && !resuming && !aside && !this.#homeDown()) {
         const read = this.#homeForged(roundId, entryId).catch(() => { /* it names a fault, no more */ });
-        if (unheard(answer)) await this.#within(read, this.batchAnswerMs);
+        if (unheard(answer)) {
+          this.homeQuiet = true;
+          await this.#within(read, this.batchAnswerMs);
+        }
       }
-      const carried = this.peers.length > 0
-          && await this.#carriedByPeers(bytes, b.firstTick + ticks.length);
+      const alone = this.#alonePeers();
+      const carried = this.peers.length > 0 && await this.#carriedByPeers(bytes, b.firstTick + ticks.length);
+      if (aside && carried === false && this.peers.some((base) => { const w = this.peerFeed(base).why; return w && !w.startsWith(CLOSED) && !unheard(w); })
+          && await this.#homeFedStill() === null && this.homeHolds === this.published.length && !this.resuming && !this.#homeDown()) {
+        const a = await this.#sendWithin(bytes, this.batchAnswerMs);
+        if (typeof a === 'string' && /^[0-9]+$/.test(a)) { answer = a; break refused; }
+        if (!unheard(a)) return { batch: b, bytes, answer: a };
+      }
       if (carried === true) {
         this.batchHead = batchId(b);
         this.nextTick = b.firstTick + ticks.length;
@@ -33274,8 +33507,8 @@ class Client {
       }
       if (this.peers.length && (resuming || aside || homeGone || unheard(answer))) {
         const word = this.peers.map((base) => this.peerFeed(base).why).find((w) => w && !w.startsWith(CLOSED));
-        this.nobodyReached = !word;
-        return { batch: b, bytes, answer: carried || word || `${CLOSED}no seat of the round was reached` };
+        this.nobodyReached = this.#noneReached(alone);
+        return { batch: b, bytes, answer: carried || (!this.nobodyReached && word) || `${CLOSED}no seat of the round was reached` };
       }
       return { batch: b, bytes, answer: carried || answer };
     }
@@ -33291,8 +33524,19 @@ class Client {
   }
 
   async #homeCatchUp() {
-    if (!this.homeFeeding) this.homeFeeding = this.#feedHome().finally(() => { this.homeFeeding = null; });
+    if (this.#homeSoon() !== null) { this.#homePump(); return null; }
+    if (!this.homeFeeding) { const feed = this.homeFeeding = this.#feedHome().finally(() => { if (this.homeFeeding === feed) this.homeFeeding = null; }); }
     return this.homeFeeding;
+  }
+
+  async #homeFedStill() {
+    let said, done = false, held = this.homeHolds, heard = Date.now();
+    const fed = this.#homeCatchUp().then((a) => { done = true; return a; });
+    for (;;) {
+      said = await this.#saidBy(fed, Date.now() + 250);
+      if (done) return said;
+      if (this.homeHolds > held) { held = this.homeHolds; heard = Date.now(); } else if (Date.now() - heard >= this.batchAnswerMs) return said;
+    }
   }
 
   async #fromPeer(base, work, none = undefined) {
@@ -33390,9 +33634,9 @@ class Client {
         if (no !== null) continue;
         if (typeof a !== 'string' || !/^[0-9]+$/.test(a)) { no = a; continue; }
         if (this.homeHolds === at) { this.homeHolds++; this.homeCaughtUp++; }
-        at++; took = true;
+        this.homeQuiet = false; at++; took = true;
       }
-      if (no !== null) return no;
+      if (no !== null) { if (unheard(no)) this.homeQuiet = true; return no; }
     }
   }
 
@@ -33423,11 +33667,11 @@ class Client {
     try {
       this.pumpPeers();
       let all = false; const every = this.awaitPeers().finally(() => { all = true; });
-      while (!all && !this.peers.some((base) => this.peerFeed(base).next > at)) await this.#within(every, 25);
-      if (!all) await this.#within(every, PEERS_MORE_MS);
+      while (!all && this.homeHolds <= at && !this.peers.some((base) => this.peerFeed(base).next > at)) await this.#within(every, 25);
+      if (!all && this.homeHolds <= at) await this.#within(every, PEERS_MORE_MS);
     } finally { this.carrying = null; }
     const took = this.peers.filter((base) => this.peerFeed(base).next > at).length;
-    if (took >= 1) return true;
+    if (took >= 1 || this.homeHolds > at) return true;
     this.published.splice(at, 1);
     for (const base of this.peers) { const f = this.peerFeed(base); if (f.next > at) f.next = at; }
     const waits = this.peers.map((base) => this.peerFeed(base)).find((f) => f.next === 0 && String(f.why).startsWith(`error ${STAKE_NOT_SEEN}`));
@@ -34018,7 +34262,7 @@ class Client {
     this.marksRefusedWhy = null;
     this.published = [];
     this.inputHeads = [];
-    this.homeHolds = 0;
+    this.pipe = null; this.homeOffer = null; this.homeHolds = 0; this.homeQuiet = false; this.homeTookMs = 0;
     this.peerFeeds = new Map();
     this.batchesInterrupted = 0;
     this.batchesLandedUnheard = 0;
@@ -34066,11 +34310,12 @@ class Client {
     this.finishing = (async () => {
       const deadline = Date.now() + FINISH_WAIT_MS;
       const cutUntil = Date.now() + FINISH_CUT_MS;
-      while (!this.ended && (this.hold.length || this.publishing) && Date.now() < (this.nobodyReached ? cutUntil : deadline)) {
-        const p = this.drain();
-        if (p && p.then) { try { await p; } catch { /* the drain names its own fault */ } }
+      const waitsForLine = () => { const m = this.#mayStillTake(); return this.nobodyReached || (m.spare && m.away); };
+      while (!this.ended && (this.hold.length || this.publishing) && Date.now() < (waitsForLine() ? cutUntil : deadline)) {
+        const held = this.hold.length, p = this.drain();
+        if (p && p.then) { try { if ((await p)?.idle) await this.#within(this.#holdPause(), FINISH_HOLD_MS); } catch { /* the drain names its own fault */ } }
         else await new Promise((r) => setTimeout(r, 25));
-        if (this.nobodyReached) await new Promise((r) => setTimeout(r, 100));
+        if (this.nobodyReached || (this.hold.length >= held && Date.now() >= deadline)) await new Promise((r) => setTimeout(r, 100));
       }
       await this.awaitPublishes();
       let mark = null;
@@ -34262,8 +34507,8 @@ class Client {
       }
       this.publishing = null;
       if (((this.inputWaiters.length && !this.nobodyReached) || (this.drainOwed && r.accepted)) && this.hold.length) {
-        const d = this.drain();
-        if (d && d.catch) d.catch(() => {});
+        const go = () => { const d = this.drain(); if (d && d.catch) d.catch(() => {}); };
+        if (!r.idle) go(); else if (!this.heldPause) this.#holdPause().then(() => { if (!this.leftPage) go(); });
       }
       return r;
     }).catch((e) => {
@@ -35686,6 +35931,37 @@ function takesAstc(doc = globalThis.document) {
   } catch { return false; }
 }
 
+// ---- arena-client/src/entry-give-up.js
+const WENT_BACK = 'You went back. Nothing was placed';
+function giveUp(stop) {
+  const join = stop.press && stop.press.join;
+  if (join && (join.locking || (join.state !== 'joining' && join.state !== 'refused'))) return false;
+  stop.asked = true;
+  if (join && join.state === 'joining') {
+    Object.assign(join, { cancelled: true, state: 'refused', stage: '', held: false, loaded: false, why: 'you went back before your entry was locked - nothing was placed' });
+    try { if (join.dropped) join.dropped(); } catch { /* the press is dropped all the same */ }
+  }
+  return true;
+}
+
+function droppedJoin(join, win) {
+  return () => {
+    join.wentBack = true;
+    try { if (win.sessionStorage.getItem('arena.ownRoundLink') === join.round) win.sessionStorage.removeItem('arena.ownRoundLink'); } catch { /* the in-memory mark goes with a reload */ }
+    for (const d of join.deposits || []) { try { d.offer.close(WENT_BACK); if (d.away) d.away(); } catch { /* the next one */ } }
+    try {
+      const q = new URLSearchParams(win.location.search);
+      if (win.ARENA_JOIN === join && q.get('round') === join.round && q.get('play') === '1') win.history.replaceState(null, '', win.location.pathname + join.back);
+    } catch { /* the address stays; without the mark a reload only shows the round */ }
+  };
+}
+
+function joinDeposit(join, offer, show) {
+  if (join && join.wentBack) { offer.close(WENT_BACK); return; }
+  const away = show();
+  if (join) (join.deposits = join.deposits || []).push({ offer, away });
+}
+
 // ---- arena-client/src/game-scripts.js
 
 
@@ -35894,6 +36170,7 @@ const KEYS = [
   [/\b[xtyzuvXYZUV]prv[1-9A-HJ-NP-Za-km-z]{100,112}\b/g, '[key]'],
   [/fedimint[0-9a-z]{40,}/gi, '[ecash]'],
   [/\b[5KLc9][1-9A-HJ-NP-Za-km-z]{50,51}\b/g, '[key]'],
+  [/[A-Za-z0-9_+/=-]{80,}/g, (m) => (/^[0-9a-f]+$/i.test(m) ? '[hex]' : '[ecash]')],   // kanban #6916: notes in their base64 form, as the wallet client's own error texts carry them
   [/(?<![0-9a-f])[0-9a-f]{32,}(?![0-9a-f])/gi, '[hex]'],
 ];
 
@@ -37295,21 +37572,30 @@ const TRANSFER_EDGES = Object.freeze({
   none: ['intent'],
   intent: ['kept', 'none'],
   kept: ['handed', 'reclaiming', 'none', 'short', 'refused', 'kept'],
-  handed: ['answered', 'reclaiming', 'handed'],
+  handed: ['answered', 'reclaiming', 'handed', 'refused'],   // refused: a take-back cut short was read back, and the seat says no (kanban #6915)
   reclaiming: ['none', 'short', 'handed', 'refused', 'reclaiming'],
   answered: ['none', 'short', 'refused', 'answered'],
-  short: [], refused: [], unreadable: [],
+  short: [], refused: [], unreadable: [],   // `refused` takes one self-step: its own look (lookForMoved)
 });
 const ECASH_HANDED_RECLAIM_MS = 600000;
+const QUIET_ASK_EVERY_MS = 3600000, QUIET_NO_DAYS = 7;   // a record read back to its end whose seat says no: how often it is asked on, and on how many different days it says no before the record ends (kanban #6915)
 const ECASH_RECEIVE_CLAIM_MS = 300000;    // a receive's claim on its record (kanban #2212): older than this, its tab is taken as gone   // a seat silent this long after the hand-over: the notes are taken back (if it did not take them)
 const SEAT_NOT_TAKEN = new Set([400, 404, 409, 429]);   // the seat's own refusal: it says it took nothing (ecash-exchange.js answers these before or instead of a receive)
 const ECASH_RECLAIM_WAIT_MS = 8000;
-const RECLAIMING = new Map();   // e-cash string -> the take-back in flight (one per string, whichever pass started it)
+const ECASH_JOIN_WAIT_MS = 8000;
+const ECASH_JOIN_TO_WAIT_MS = 30000;
+const LOOK_GONE_MS = 250, BEHIND = 'an earlier move is still on its way: it goes on by itself';
+const LATE = new WeakSet();   // the resumes left behind whose end is already to be told (kanban #8888)
+const RECLAIMING = new Map();   // e-cash string -> its receive in flight, a take-back or a seat's answer (one per string, whichever pass started it)
 const HOLDS = new Map();   // phrase16 -> the work still running under this page's one hold of that phrase's lock (kanban #8157)
+const ADVANCING = new Map();   // record key -> the resume at it in this tab (kanban #8699)
+const TRIED = new Map();   // record key -> { at, asked, n, later }: the `n` resumes of this tab that ended at it without its node's answer, `asked` when one had asked the node, `later` when the last answer was "ask again" (kanban #8888)
+const triedLately = (key) => { const t = TRIED.get(key); return t && Date.now() - t.at < ARRIVING_HOLDS_MS ? t : null; };
+const UNANSWERED = ['intent', 'kept', 'handed'];
 
 function ecashTransferStep(rec, to, patch = {}) {
   const from = rec && rec.state ? rec.state : 'none';
-  if (!(TRANSFER_EDGES[from] || []).includes(to)) throw new Error(`an e-cash transfer goes ${from} -> ${(TRANSFER_EDGES[from] || []).join(' | ') || 'nowhere'}, not -> ${to}`);
+  if (!(TRANSFER_EDGES[from] || []).includes(to) && !(from === 'refused' && to === 'refused' && rec.look)) throw new Error(`an e-cash transfer goes ${from} -> ${(TRANSFER_EDGES[from] || []).join(' | ') || 'nowhere'}, not -> ${to}`);
   if (to === 'none') return null;
   const next = { ...(rec || {}), ...patch, v: 3, state: to };
   delete next.memoryOnly;
@@ -37344,7 +37630,7 @@ function moveEcashTransfer(storage, key, rec, to, patch = {}, put = putRoomy) {
 const moved = (e) => e && e.code === 'ECASH_TRANSFER_MOVED';
 
 function ecashTransferMsatInFlight(rec) {
-  if (!rec || rec.look) return 0n;   // looked for (kanban #6915): not known to be there
+  if (!rec || rec.look || rec.quiet) return 0n;   // looked for (kanban #6915): not known to be there. `quiet`: read back to the end, and the seat says no
   try {
     if (['kept', 'handed', 'reclaiming'].includes(rec.state)) return BigInt(rec.msat || 0);
     if (rec.state === 'answered') return BigInt(rec.answerMsat || rec.msat || 0);
@@ -37443,6 +37729,7 @@ async function recoverEcashIntent({ storage, key, rec, wallet, put = putRoomy })
 const NOTES_SEEN_MS = 20000;
 async function receiveKeptEcash({ storage, key, rec, receive, field = 'ecash', agreedMsat = null, federation = null, onRejected = 'refused',
   settle = null, put = putRoomy, nowMs = () => Date.now(), alreadyReceivedOk = true, holds = null, into = null, onLook = () => {}, seenMs = NOTES_SEEN_MS, stepMs = 250 }) {
+  const exchange = String(key).startsWith(ECASH_EXCHANGE_PREFIX);
   const ecash = rec && rec[field];
   if (!ecash) return { ok: false, why: 'the record keeps no e-cash to receive' };
   const agreed = BigInt(agreedMsat === null ? rec.msat || 0 : agreedMsat);
@@ -37450,20 +37737,21 @@ async function receiveKeptEcash({ storage, key, rec, receive, field = 'ecash', a
   const write = (to, patch) => { if (rec.memoryOnly) return null; try { return moveEcashTransfer(storage, key, rec, to, { receivingAtMs: undefined, receivingHeldMsat: undefined, ...patch }, put); } catch (e) { if (moved(e)) return null; throw e; } };
   if (federation && face && face.federation && face.federation !== String(federation).toLowerCase())
     return { ok: false, why: `that e-cash is of federation ${face.federation.slice(0, 8)}, not ${String(federation).slice(0, 8)}: not received` };
+  const before = rec.receiveBegunAtMs, startedAt = into ? into.now() : nowMs();
   if (!rec.memoryOnly) {
     if (rec.receivingAtMs && nowMs() - Number(rec.receivingAtMs) < ECASH_RECEIVE_CLAIM_MS)
       return { ok: false, retry: true, busy: true, why: 'another receive of this record is running (another tab)' };
     let held = into && /^\d+$/.test(String(rec.receivingHeldMsat ?? '')) ? rec.receivingHeldMsat : null;
     if (holds && held === null) { let timer; try { held = await Promise.race([holds(), new Promise((ok) => { timer = setTimeout(() => ok(null), 1000); })]); } catch { held = null; } clearTimeout(timer); }
-    try { rec = moveEcashTransfer(storage, key, rec, rec.state, { receivingAtMs: nowMs(), receivingHeldMsat: held === null || held === undefined ? undefined : String(held) }, put); }
+    try { rec = moveEcashTransfer(storage, key, rec, rec.state, { receivingAtMs: nowMs(), receivingHeldMsat: held === null || held === undefined ? undefined : String(held), ...(exchange ? { receiveBegunAtMs: before ?? startedAt } : into && !rec.look ? { receiveBegunAtMs: into.now() } : {}) }, put); }
     catch (e) { if (moved(e)) return { ok: false, retry: true, busy: true, why: 'the record moved under this receive (another tab is receiving it)' }; /* not written: received unclaimed, as before */ }
   }
   const unclaim = () => { if (rec.receivingAtMs) write(rec.state, into ? { receivingHeldMsat: rec.receivingHeldMsat } : {}); };
-  if (into && rec.look) return look();
+  if (into && rec.look && !exchange) return look();
   let got;
   try { if (into) await into.fresh(); got = JSON.parse(await receive(ecash)); }
   catch (e) { unclaim(); return { ok: false, retry: true, why: e && e.message ? e.message : String(e) }; }
-  const state = got && got.state;
+  let state = got && got.state;
   if (state === 'AlreadyReceived' && !alreadyReceivedOk) {
     write('refused', { why: 'the wallet had already received that e-cash before this record asked it: nothing was credited for it' });
     return { ok: false, state, refused: true, why: 'the e-cash was already received before: nothing credited' };
@@ -37472,7 +37760,7 @@ async function receiveKeptEcash({ storage, key, rec, receive, field = 'ecash', a
     const credited = creditedOf(got, ecash);
     if (credited !== null && credited >= agreed) {
       if (into) {   // "Success" says the federation took the notes; the record goes once the new ones are in the wallet (kanban #6915)
-        const is = await arrived(); if (is === 'refused' && !rec.memoryOnly) return look();   // the wallet's log knows a receive that was refused: by a page cut short since
+        const is = await arrived(); if (is === 'refused' && !rec.memoryOnly) { if (!exchange) return look(); state = 'Rejected'; return rejected(); }   // the wallet's log knows a receive that was refused: by a page cut short since
         if (is === 'coming') return { ok: true, state, waiting: true, credited: String(credited) };   // the record stays claimed, and is looked at again
       }
       if (settle && state === 'Success') { try { await settle(got); } catch { /* the removal does not wait longer */ } }
@@ -37483,13 +37771,16 @@ async function receiveKeptEcash({ storage, key, rec, receive, field = 'ecash', a
     return { ok: true, state, short: true, credited: credited === null ? null : String(credited),
       why: `credited ${credited === null ? 'an unreadable amount' : credited + ' msat'} for ${agreed} msat agreed: the record is kept` };
   }
-  if (state === 'Rejected' && into && !rec.memoryOnly) return look();
-  if (state === 'Rejected') {
-    write(onRejected, onRejected === 'handed' ? { seatTook: true } : { why: `the federation said Rejected: the ${field === 'answer' ? 'seat\'s' : 'kept'} notes were spent elsewhere` });
-    return { ok: false, state, refused: onRejected === 'refused', why: 'the federation said Rejected' };
-  }
+  if (state === 'Rejected' && into && !exchange && !rec.memoryOnly) return look();
+  if (state === 'Rejected') return rejected();
   unclaim();
   return { ok: false, state, retry: true, why: `the federation said ${state}` };
+
+  function rejected() {
+    const atMs = before ?? startedAt, owed = !exchange ? {} : into && into.readSince(atMs) && !into.owed() ? { backReadAtMs: nowMs() } : { look: { atMs } };
+    write(onRejected, onRejected === 'handed' ? { seatTook: true, receiveBegunAtMs: undefined, ...owed } : { why: `the federation said Rejected: the ${field === 'answer' ? 'seat\'s' : 'kept'} notes were spent elsewhere`, ...owed });
+    return { ok: false, state, refused: onRejected === 'refused', why: 'the federation said Rejected' };
+  }
 
   async function arrived() {
     for (const until = Date.now() + seenMs; ;) { const is = into.received(ecash); if (is !== 'coming' || Date.now() >= until) return is; await new Promise((ok) => setTimeout(ok, stepMs)); }
@@ -37497,16 +37788,82 @@ async function receiveKeptEcash({ storage, key, rec, receive, field = 'ecash', a
   async function look() {
     const claim = (patch) => { try { rec = moveEcashTransfer(storage, key, rec, rec.state, { receivingAtMs: nowMs(), ...patch }, put); return true; } catch { return false; } };
     const later = (why, waits) => { write(rec.state, {}); return { ok: false, state: 'Rejected', retry: true, looking: true, waits, why }; };
-    if (!claim({ look: rec.look || { atMs: into.now() } })) return { ok: false, retry: true, busy: true, why: 'the record moved under this receive (another tab is looking for it)' };
-    if (!rec.look.begunAtMs && !into.readSince(rec.look.atMs)) {
-      let why = null; const still = setInterval(() => claim({}), ECASH_RECEIVE_CLAIM_MS / 5); if (still.unref) still.unref(); const told = (waits) => { try { onLook({ msat: String(agreed), waits }); } catch { /* the words are not the money */ } };
-      try { await into.readBack(() => { claim({ look: { ...rec.look, begunAtMs: nowMs() } }); told(null); }); } catch (e) { why = (e && e.message) || String(e); } finally { clearInterval(still); }
-      if (!rec.look.begunAtMs) { why = why || 'the wallet was busy'; told(why); return later(why, true); }
-      if (why) return later(why, false);
-    }
-    if (into.owed()) return later('the wallet is still being read back', false);
-    const holdsMsat = await into.holds(); write('refused', { why: 'the federation said Rejected; the wallet was read back from it to the end' });
+    if (!claim({ look: rec.look || { atMs: before ?? rec.receiveBegunAtMs ?? into.now() } })) return { ok: false, retry: true, busy: true, why: 'the record moved under this receive (another tab is looking for it)' };
+    const not = await readBackFor({ into, look: rec.look, claim, msat: String(agreed), onLook, nowMs });
+    if (not) return later(not.why, not.waits);
+    const holdsMsat = await into.holds(), why = 'the federation said Rejected; the wallet was read back from it to the end';
+    write('refused', { why });
     return { ok: true, state: 'Read', looked: true, holdsMsat };
+  }
+}
+
+async function readBackFor({ into, look, claim, msat, onLook, nowMs }) {
+  if (!look.begunAtMs && !into.readSince(look.atMs)) {
+    let why = null, begun = false; const still = setInterval(() => claim({}), ECASH_RECEIVE_CLAIM_MS / 5); if (still.unref) still.unref(); const told = (waits) => { try { onLook({ msat, waits }); } catch { /* the words are not the money */ } };
+    try { await into.readBack(() => { begun = true; claim({ look: { ...look, begunAtMs: nowMs() } }); told(null); }); } catch (e) { why = (e && e.message) || String(e); } finally { clearInterval(still); }
+    if (!begun) { why = why || 'the wallet was busy'; told(why); return { why, waits: true }; }
+    if (why) return { why, waits: false };
+  }
+  return into.owed() ? { why: 'the wallet is still being read back', waits: false } : null;
+}
+
+const ISSUING = 'the notes are still being issued into the wallet: the exchange is done once they are in';
+
+const ARRIVING_WAIT_MS = 60000, ARRIVING_STEP_MS = 1000, ARRIVING_HOLDS_MS = 600000, ARRIVING_READ_MS = 5000, ARRIVING_OPEN_MS = 180000, ARRIVING_OPEN_SAID_MS = 2000;
+async function awaitArrivingExchange({ storage, keys, to, phrase16 = null, needMsat, haveMsat = null, openTo, intoFor = null, gone = () => false, onStep = () => {}, nowMs = () => Date.now() }) {
+  const need = BigInt(needMsat), mine = phrase16 ? String(phrase16).slice(0, 16) : null;
+  const givenUp = { done: { ok: false, arriving: true, why: 'nothing more was sent: this join was given up or its round closed' } };
+  const within = (work, ms) => new Promise((ok) => {
+    const end = (got) => { clearTimeout(late); clearInterval(watch); ok(got); };
+    const late = setTimeout(() => end(null), ms), watch = setInterval(() => { if (gone()) end(null); }, ARRIVING_STEP_MS / 4);
+    new Promise((done) => done(work())).then((v) => end({ v }), () => end(null));
+  });
+  const slow = setTimeout(() => onStep('Opening your wallet for this round \u2026'), ARRIVING_OPEN_SAID_MS);
+  const opened = await within(openTo, ARRIVING_OPEN_MS);
+  clearTimeout(slow);
+  if (gone()) return givenUp;
+  if (!opened) return { done: { ok: false, arriving: true, why: 'the wallet of this round did not open: nothing was sent. Press Join again in a minute' } };
+  const wallet = opened.v;
+  let into = null, have = haveMsat === null ? null : BigInt(haveMsat);
+  try { into = intoFor ? intoFor(wallet) : null; } catch { /* the wallet cannot be asked: the records alone say */ }
+  const records = [], held = new Set(), young = (atMs) => Math.abs(nowMs() - Number(atMs || 0)) < ARRIVING_HOLDS_MS;
+  let from = null;
+  let stuck = false;
+  const running = () => {
+    let runs = false; stuck = false;
+    for (const k of keys || []) {
+      const r = readEcashTransfer(storage, k);
+      if (!r || r.to !== to || (r.fromKey && r.fromKey !== mine)) continue;
+      if (r.state === 'answered' && !held.has(k) && young(r.receiveBegunAtMs || r.answeredAtMs)) { held.add(k); records.push({ k, ...r }); }
+      else if (UNANSWERED.includes(r.state) || (r.state === 'reclaiming' && !r.neverHanded)) {
+        const t = triedLately(k), fresh = young(r.handedAtMs || r.atMs);
+        const done = t && (fresh ? t.n > 1 && !t.later : t.asked || t.n > 1);
+        if (ADVANCING.has(k)) { if (done) continue; runs = true; }
+        else if (t && !done && !r.quiet && r.state !== 'reclaiming') stuck = true;
+        else continue;
+      }
+      else continue;
+      from = from || r.from;
+    }
+    return runs;
+  };
+  if (!running() && !stuck && have === null && !records.length) return { needMsat: need };
+  const coming = (r) => {
+    let is = null; try { is = into ? into.received(r.answer) : null; } catch { /* not known */ }
+    return is === 'coming' || (is !== 'in' && is !== 'refused' && readEcashTransfer(storage, r.k)?.state === 'answered');
+  };
+  for (let until = null, said = false; ;) {
+    const runs = running(), open = records.some(coming) || runs;   // the records first, the balance after them: notes landing between are counted
+    const read = await within(async () => BigInt(await wallet.balanceMsat()), ARRIVING_READ_MS);
+    if (gone()) return givenUp;
+    if (read && have === null) have = read.v;
+    const came = read && read.v > have ? read.v - have : 0n;
+    if (read && came >= need) return { done: { ok: true, msat: String(came), from } };
+    if (read && !open) return stuck ? { done: { ok: false, pending: true, arriving: true, why: 'an earlier move of your sats is not finished: nothing more was sent. Press Join again in a minute' } } : { needMsat: need - came };
+    if (until === null) until = nowMs() + ARRIVING_WAIT_MS;
+    else if (nowMs() >= until) return { done: { ok: false, pending: true, arriving: true, why: read ? 'your sats are still arriving: nothing more was sent. Press Join again in a minute' : 'your sats could not be counted: nothing more was sent. Press Join again in a minute' } };
+    if (open && !said) { said = true; onStep('Your sats are arriving \u2026'); }
+    await new Promise((ok) => setTimeout(ok, ARRIVING_STEP_MS));
   }
 }
 
@@ -37559,8 +37916,25 @@ function noteAnswerReceived(storage, fp, key, put) {
 }
 
 async function advanceEcashExchange({ storage, key, rec, walletFrom, walletTo, fetcher = fetch, seats = [], nowMs = Date.now(), put = putRoomy,
-  timeoutMs = 60000, reclaimWaitMs = null }) {
+  timeoutMs = 60000, reclaimWaitMs = null, intoFor = null, seenMs }) {
+  const into = (w, federation) => (intoFor ? intoFor(w, federation) : null);
   const mv = (to, patch) => (rec = moveEcashTransfer(storage, key, rec, to, patch, put));
+  const cutShort = !!rec && rec.state === 'reclaiming';
+  const bounded = async (string, start) => {
+    let running = RECLAIMING.get(string);
+    const found = !!running;   // started by an earlier pass: not waited for again, only read if it has settled
+    if (!running) {
+      running = start();
+      RECLAIMING.set(string, running);
+      const settled = () => { RECLAIMING.delete(string); };
+      running.then(settled, settled);
+    }
+    if (reclaimWaitMs == null) return running;
+    if (found) return Promise.race([running, Promise.resolve(null)]);
+    let timer;
+    return Promise.race([running, new Promise((ok) => { timer = setTimeout(() => ok(null), reclaimWaitMs); })]).finally(() => clearTimeout(timer));
+  };
+  const takeBack = (w, more) => () => receiveKeptEcash({ storage, key, rec, receive: (e) => w.receiveEcash(e), field: 'ecash', federation: rec.from, put, seenMs, ...more });
   try {
     for (let i = 0; i < 6; i++) {
       if (!rec) return { ok: false, why: 'the record is gone' };
@@ -37571,33 +37945,33 @@ async function advanceEcashExchange({ storage, key, rec, walletFrom, walletTo, f
       }
       if (rec.state === 'kept') { mv('reclaiming', { refusedBySeat: true, seatSaid: 'never handed to a seat', neverHanded: true }); continue; }
       if (rec.state === 'handed') {
+        if (rec.quiet && nowMs - Number(rec.lastAskMs || 0) < QUIET_ASK_EVERY_MS) return { ok: false, pending: true, quiet: true, why: rec.why };
         let a = { silent: 'no seat named' };
         for (const seat of rec.seat ? [rec.seat] : seats) { a = await askSeat({ seat, rec, fetcher, timeoutMs }); if (a.answer) break; }
-        if (a.answer) { mv('answered', { answer: a.answer.ecash, answerMsat: String(a.answer.msat || ''), answeredAtMs: nowMs }); continue; }
+        if (a.answer) { mv('answered', { answer: a.answer.ecash, answerMsat: String(a.answer.msat || ''), answeredAtMs: nowMs, receivingAtMs: undefined, receivingHeldMsat: undefined, look: undefined, receiveBegunAtMs: undefined, backReadAtMs: undefined, quiet: undefined, why: undefined }); continue; }
         if (a.refused && rec.seat && !rec.seatTook) { mv('reclaiming', { refusedBySeat: true, seatSaid: a.refused }); continue; }
         if (nowMs - Number(rec.handedAtMs || 0) >= ECASH_HANDED_RECLAIM_MS && !rec.seatTook) { mv('reclaiming', { refusedBySeat: false, seatSaid: a.silent || a.refused }); continue; }
-        mv('handed', { lastAskMs: nowMs, seatSaid: a.silent || a.refused });
-        return { ok: false, pending: true, why: `the seat has not answered yet (${a.silent || a.refused}); asked again with the same notes` };
+        if (!RECLAIMING.has(rec.ecash)) mv('handed', { lastAskMs: nowMs, seatSaid: a.silent || a.refused });   // a read-back running behind writes this record when it ends
+        if (rec.backReadAtMs && a.refused && !a.refused.startsWith('429')) {
+          const noDay = Math.floor(nowMs / 86400000), noDays = (rec.noDays || 0) + (rec.noDay === noDay ? 0 : 1);
+          mv(noDays >= QUIET_NO_DAYS ? 'refused' : 'handed', { quiet: true, why: 'taken back into the wallet before the browser was closed', seatSaid: a.refused, lastAskMs: nowMs, noDay, noDays });
+          return { ok: false, reclaimed: true, why: rec.why };
+        }
+        return { ok: false, pending: true, later: /^503 /.test(a.silent || ''), why: `the seat has not answered yet (${a.silent || a.refused}); asked again with the same notes` };   // 503: it has the notes and says when it pays
       }
       if (rec.state === 'reclaiming') {
-        const notes = rec.ecash;
-        let back = RECLAIMING.get(notes);
-        const found = !!back;   // started by an earlier pass: not waited for again, only read if it has settled
-        if (!back) {
-          back = receiveKeptEcash({ storage, key, rec, receive: (e) => walletFrom.receiveEcash(e), field: 'ecash', federation: rec.from,
-            onRejected: rec.neverHanded && rec.refusedBySeat && rec.seat ? 'refused' : 'handed', put });
-          RECLAIMING.set(notes, back);
-          const settled = () => { RECLAIMING.delete(notes); };
-          back.then(settled, settled);
-        }
-        let timer;
-        const r = reclaimWaitMs == null ? await back
-          : found ? await Promise.race([back, Promise.resolve(null)])
-            : await Promise.race([back, new Promise((ok) => { timer = setTimeout(() => ok(null), reclaimWaitMs); })]).finally(() => clearTimeout(timer));
+        const onRejected = rec.neverHanded && rec.refusedBySeat && rec.seat ? 'refused' : 'handed';
+        const its = into(walletFrom, rec.from);
+        const r = await bounded(rec.ecash, takeBack(walletFrom, { onRejected, into: its }));
         if (!r) return { ok: false, pending: true, waiting: true, why: 'the federation the notes left does not answer yet: taken back as soon as it does' };
+        if (r.waiting) return { ok: false, pending: true, waiting: true, why: ISSUING };
         if (r.ok) return { ok: false, reclaimed: true, short: !!r.short, why: rec.seatSaid || 'taken back' };
-        if (r.state === 'Rejected') return r.refused ? { ok: false, lost: true, why: `the seat ${rec.seat} refused and the notes were spent: kept as evidence` }
-          : { ok: false, pending: true, why: 'the seat took the notes: it is asked again for its answer' };
+        if (r.state === 'Rejected' && r.refused) return { ok: false, lost: true, why: `the seat ${rec.seat} refused and the notes were spent: kept as evidence` };
+        if (r.state === 'Rejected') {
+          const now = readEcashTransfer(storage, key);
+          if (cutShort && now && now.state === 'handed') { rec = now; continue; }   // cut short before: the seat is asked in this pass
+          return { ok: false, pending: true, why: 'the seat took the notes: it is asked again for its answer' };
+        }
         return { ok: false, pending: true, why: r.why };
       }
       if (rec.state === 'answered') {
@@ -37615,8 +37989,10 @@ async function advanceEcashExchange({ storage, key, rec, walletFrom, walletTo, f
         const mine = seen[fp] === key;
         if (!mine) noteAnswerReceived(storage, fp, key, put);
         const w = await walletTo();
-        const r = await receiveKeptEcash({ storage, key, rec, receive: (e) => w.receiveEcash(e), field: 'answer', agreedMsat: rec.msat, federation: rec.to, put,
-          alreadyReceivedOk: mine });
+        const r = await bounded(rec.answer, () => receiveKeptEcash({ storage, key, rec, receive: (e) => w.receiveEcash(e), field: 'answer', agreedMsat: rec.msat, federation: rec.to, put,
+          alreadyReceivedOk: mine, into: into(w, rec.to), seenMs }));
+        if (!r) return { ok: false, pending: true, waiting: true, why: 'the seat\'s answer is not received yet: done as soon as the federation answers' };
+        if (r.waiting) return { ok: false, pending: true, waiting: true, state: r.state, why: ISSUING };
         return r.ok ? { ok: true, msat: r.credited, state: r.state, short: !!r.short, why: r.why } : { ok: false, pending: !!r.retry, lost: !!r.refused, state: r.state, why: r.why };
       }
       return { ok: false, done: true, why: `kept as ${rec.state}` };
@@ -37626,7 +38002,7 @@ async function advanceEcashExchange({ storage, key, rec, walletFrom, walletTo, f
 }
 
 async function exchangeEcashInto({ storage, from, to, needMsat, seats, walletFrom, walletTo, fetcher = fetch, put = putRoomy,
-  nowMs = Date.now(), onStep = () => {}, timeoutMs = 60000, offerTimeoutMs = 8000, maxSeats = 3, phrase16 = null }) {
+  nowMs = Date.now(), onStep = () => {}, timeoutMs = 60000, offerTimeoutMs = 8000, maxSeats = 3, phrase16 = null, intoFor = null, gone = () => false }) {
   const need = BigInt(needMsat);
   const list = [...(seats || [])];
   const said = new Array(list.length).fill(undefined);
@@ -37663,17 +38039,18 @@ async function exchangeEcashInto({ storage, from, to, needMsat, seats, walletFro
   let why = '';
   for (let i = 0; i < offering.length; i++) {
     const seat = offering[i];
+    if (gone()) return { ok: false, from, why: 'nothing was sent: this join was given up or its round closed' };
     const key = `${ECASH_EXCHANGE_PREFIX}${nowMs}.${i}`;
     const s = await sendKeptEcash({ storage, key, wallet: walletFrom, amountMsat: need, fields: { kind: 'exchange', from, to, msat: String(need), seat, ...(phrase16 ? { fromKey: String(phrase16).slice(0, 16) } : {}) }, put, nowMs });
     if (!s.sent || s.memoryOnly) return { ok: false, from, why: s.why || 'nothing sent' };
     let rec;
     try { rec = moveEcashTransfer(storage, key, s.rec, 'handed', { seat, handedAtMs: nowMs }, put); }
     catch (e) {
-      const back = await advanceEcashExchange({ storage, key, rec: s.rec, walletFrom, walletTo, fetcher, nowMs, put, timeoutMs });
+      const back = await advanceEcashExchange({ storage, key, rec: s.rec, walletFrom, walletTo, fetcher, nowMs, put, timeoutMs, intoFor });
       return { ok: false, from, why: `the hand-over could not be written first (${e.message}); ${back.reclaimed ? 'the notes are back' : back.why}` };
     }
     onStep(`exchanging at ${String(seat).replace(/^https?:\/\//, '').slice(0, 40)}`);
-    const r = await advanceEcashExchange({ storage, key, rec, walletFrom, walletTo, fetcher, nowMs, put, timeoutMs });
+    const r = await advanceEcashExchange({ storage, key, rec, walletFrom, walletTo, fetcher, nowMs, put, timeoutMs, intoFor });
     if (r.ok) return { ok: true, from, to, msat: r.msat, state: r.state, short: r.short, why: r.why, seat };
     why = r.why;
     if (!r.reclaimed) return { ok: false, from, why, pending: !!r.pending };
@@ -37681,23 +38058,67 @@ async function exchangeEcashInto({ storage, from, to, needMsat, seats, walletFro
   return { ok: false, from, why: why || 'every offering seat refused' };
 }
 
+function comesSoon({ storage, rows, to, needMsat, spendableIn, nowMs = Date.now() }) {
+  const sum = new Map();
+  for (const row of rows) {
+    if (!row.behind || row.other || !/^\d+$/.test(row.msat) || !(Math.abs(nowMs - row.atMs) < ARRIVING_HOLDS_MS)) continue;
+    const r = readEcashTransfer(storage, row.key), back = !!r && r.state === 'reclaiming', into = back ? r.from : r ? r.to : row.into;
+    if (into && (into !== to || back) && !(r && ['short', 'refused', 'unreadable'].includes(r.state))) sum.set(into, (sum.get(into) || 0n) + BigInt(row.msat));
+  }
+  return [...sum].some(([f, msat]) => msat + BigInt(spendableIn(f)) >= BigInt(needMsat));
+}
+
 async function resumeEcashExchanges({ storage, keys, walletFor, fetcher = fetch, seats = [], nowMs = Date.now(), put = putRoomy, timeoutMs = 30000,
   reclaimWaitMs = ECASH_RECLAIM_WAIT_MS, phrase16 = null, takeUnnamed = false, walletForPhrase = null, leavePhrase = () => {}, onHold = () => {}, openMs = 10000,
+  intoFor = null, to = null, gone = () => false, waitMs = null, toWaitMs = null, onLate = null,
   locks = (typeof navigator !== 'undefined' && navigator && navigator.locks && typeof navigator.locks.request === 'function') ? navigator.locks : null }) {
   const mine = phrase16 ? String(phrase16).slice(0, 16) : null;
   const out = [];
-  const advance = async (key, rec, open) => {
-    try {
-      const walletFrom = await open(rec.from);
-      const r = await advanceEcashExchange({ storage, key, rec, walletFrom, walletTo: () => open(rec.to), fetcher, seats, nowMs, put, timeoutMs, reclaimWaitMs });
-      out.push({ key, ...r });
-    } catch (e) { out.push({ key, ok: false, why: e && e.message ? e.message : String(e) }); }
+  let waited = 0, toWaited = 0;
+  const waitFor = async (running, left) => {
+    let late, look;
+    const got = gone() || (left !== null && left <= 0) ? null : await new Promise((ok) => {
+      if (left !== null) late = setTimeout(() => ok(null), left);
+      look = setInterval(() => { if (gone()) ok(null); }, LOOK_GONE_MS);
+      running.then(ok);
+    });
+    clearTimeout(late); clearInterval(look);
+    return got;
+  };
+  const behind = (key, more) => ({ key, ok: false, pending: true, behind: true, why: BEHIND, ...more });
+  const within = async (key, rec, running) => {
+    const into = to !== null && rec.to === to, from = Date.now();
+    const row = await waitFor(running, !into ? waitMs - waited : toWaitMs === null ? null : toWaitMs - toWaited);
+    if (into) toWaited += Date.now() - from; else waited += Date.now() - from;
+    if (row) return row;
+    if (onLate && !LATE.has(running)) { LATE.add(running); running.then(onLate).catch(() => { /* the caller's own fault */ }); }
+    return behind(key, { into: rec.state === 'reclaiming' ? rec.from : rec.to, msat: String(rec.msat ?? 0), atMs: Number(rec.handedAtMs || rec.atMs || 0) });
+  };
+  const advance = async (key, rec, open, own = { intoFor }, bound = false, rows = out) => {
+    let running = ADVANCING.get(key);
+    if (!running) {
+      let asked = false;
+      running = (async () => {
+        try {
+          const walletFrom = await open(rec.from); asked = true;
+          return { key, ...await advanceEcashExchange({ storage, key, rec, walletFrom, walletTo: () => open(rec.to), fetcher, seats, nowMs, put, timeoutMs, reclaimWaitMs, ...own }) };
+        } catch (e) { return { key, ok: false, why: e && e.message ? e.message : String(e) }; }
+      })();
+      ADVANCING.set(key, running);
+      running.then((row) => {
+        ADVANCING.delete(key);
+        const t = triedLately(key);
+        if ([...UNANSWERED, 'reclaiming'].includes(readEcashTransfer(storage, key)?.state)) TRIED.set(key, { at: Date.now(), asked: asked || !!(t && t.asked), n: 1 + (t ? t.n : 0), later: !!row.later }); else TRIED.delete(key);
+      });
+    }
+    rows.push(bound && waitMs !== null ? await within(key, rec, running) : await running);
   };
   for (const key of (keys || []).filter((k) => String(k).startsWith(ECASH_EXCHANGE_PREFIX))) {
+    if (waitMs !== null && gone()) break;   // the join is given up: nothing more is started (kanban #8888)
     const rec = readEcashTransfer(storage, key);
     if (!rec || ['short', 'refused', 'unreadable'].includes(rec.state)) continue;
-    if (!rec.fromKey) { if (takeUnnamed) await advance(key, rec, walletFor); continue; }   // unnamed: only in a browser of one phrase
-    if (rec.fromKey === mine) { await advance(key, rec, walletFor); continue; }
+    if (!rec.fromKey) { if (takeUnnamed) await advance(key, rec, walletFor, undefined, true); continue; }   // unnamed: only in a browser of one phrase
+    if (rec.fromKey === mine) { await advance(key, rec, walletFor, undefined, true); continue; }
     if (!locks || !/^[0-9a-f]{16}$/i.test(rec.fromKey)) continue;
     const other = String(rec.fromKey).toLowerCase();
     const opener = walletForPhrase ? (fid) => walletForPhrase(other, fid) : walletFor;
@@ -37713,18 +38134,21 @@ async function resumeEcashExchanges({ storage, keys, walletFor, fetcher = fetch,
       return (fid) => (fid === r.from ? Promise.resolve({ receiveEcash: async (e) => (await (w || (w = open(fid)))).receiveEcash(e) }) : open(fid));
     };
     const reread = () => { const r = readEcashTransfer(storage, key); return !r || ['short', 'refused', 'unreadable'].includes(r.state) || r.fromKey !== rec.fromKey ? null : r; };
+    const rows = [];
+    let taken;   // the lock is answered: a further record of this phrase then joins the hold
+    const answered = new Promise((ok) => { taken = ok; });
     const move = async (again, hold) => {
-      await advance(key, again, openLazily(again));
-      const back = RECLAIMING.get(again.ecash) || RECLAIMING.get(readEcashTransfer(storage, key)?.ecash);
-      if (back) hold.push(back);
+      await advance(key, again, openLazily(again), {}, false, rows);
+      const now = readEcashTransfer(storage, key);
+      for (const string of new Set([again.ecash, again.answer, now?.ecash, now?.answer])) { const running = RECLAIMING.get(string); if (running) hold.push(running); }
     };
-    await new Promise((passOn) => {
+    const moved = new Promise((passOn) => {
       (async () => {
         try {
           const held = HOLDS.get(other);
           if (held) {
             const again = reread();
-            if (again) { const work = move(again, held); held.push(work); await work; }   // in the hold before the first await
+            if (again) { const work = move(again, held); held.push(work); taken(); await work; }   // in the hold before the first await
           } else await locks.request('arena.phrase.' + other, { ifAvailable: true }, async (lock) => {
             if (!lock) return;   // a live tab plays that phrase: its own tab moves it on
             const again = reread();
@@ -37735,6 +38159,7 @@ async function resumeEcashExchanges({ storage, keys, walletFor, fetcher = fetch,
             try { onHold(other); } catch { /* the lock is held all the same */ }
             const hold = [];
             HOLDS.set(other, hold);
+            taken();
             try {
               await move(again, hold);
             } finally {
@@ -37745,12 +38170,172 @@ async function resumeEcashExchanges({ storage, keys, walletFor, fetcher = fetch,
               try { await leavePhrase(other); } catch { /* the next open reads the store */ }   // its wallets closed before the lock goes
             }
           });
-        } catch (e) { out.push({ key, ok: false, why: e && e.message ? e.message : String(e) }); }
+        } catch (e) { rows.push({ key, ok: false, why: e && e.message ? e.message : String(e) }); }
         passOn();
       })();
-    });
+    }).then(() => rows);
+    await Promise.race([answered, moved]);
+    const from = Date.now(), done = waitMs === null ? await moved : await waitFor(moved, waitMs - waited);
+    waited += Date.now() - from;
+    if (done) out.push(...done);
+    else {
+      out.push(behind(key, { other: true }));
+      if (onLate) moved.then((late) => late.forEach(onLate)).catch(() => { /* the caller's own fault */ });
+    }
   }
   return out;
+}
+
+async function lookForMoved({ storage, keys, phrase16 = null, takeUnnamed = false, walletFor, intoFor, onLook = () => {}, onLooked = () => {}, put = putRoomy, nowMs = () => Date.now() }) {
+  const mine = phrase16 ? String(phrase16).slice(0, 16) : null, out = [], said = new Set();
+  for (const key of (keys || []).filter((k) => String(k).startsWith(ECASH_EXCHANGE_PREFIX))) {
+    const rec = readEcashTransfer(storage, key);
+    if (!rec || !rec.look || (rec.fromKey ? rec.fromKey !== mine : !takeUnnamed)) continue;
+    if (rec.receivingAtMs && nowMs() - Number(rec.receivingAtMs) < ECASH_RECEIVE_CLAIM_MS) continue;   // another call or tab is at it
+    const federation = String(rec.answer ? rec.to : rec.from), { atMs } = rec.look;
+    const write = (patch) => { try { const now = readEcashTransfer(storage, key); if (!now || !now.look || now.look.atMs > atMs) return false; moveEcashTransfer(storage, key, now, now.state, patch, put); return true; } catch { return false; } };
+    const claim = (patch) => write({ receivingAtMs: nowMs(), ...patch });
+    try {
+      const into = intoFor(await walletFor(federation), federation);
+      if (!claim({})) continue;
+      const not = await readBackFor({ into, look: rec.look, claim, msat: String(rec.msat || 0), onLook, nowMs });
+      if (not) { write({ receivingAtMs: undefined }); out.push({ key, looked: false, why: not.why, waits: not.waits }); continue; }
+      const row = { key, looked: true, holdsMsat: await into.holds() };
+      write({ look: undefined, receivingAtMs: undefined, receiveBegunAtMs: undefined, backReadAtMs: nowMs(), ...(rec.state === 'refused' ? { why: 'the federation said Rejected; the wallet was read back from it to the end' } : {}) });
+      out.push(row);
+      if (!said.has(federation)) { said.add(federation); try { onLooked(row); } catch { /* the words are not the money */ } }
+    } catch (e) { write({ receivingAtMs: undefined }); out.push({ key, looked: false, why: e && e.message ? e.message : String(e) }); }
+  }
+  return out;
+}
+
+// ---- arena-client/src/moved-on.js
+
+
+const MOVED_ON_OPEN_MS = 60000;
+const MOVED_ON_WAIT_MS = 5000, MOVED_ON_WAIT_TRIES = 120;   // behind a join: asked again every 5 s, for at most 10 minutes
+const MOVED_ON_AGAIN_MS = [60000, 300000, 900000], MOVED_ON_HIDDEN_MS = 3600000;
+const MOVED_ON_OVER = ['short', 'refused', 'unreadable'];   // nothing more comes of such a record, unless it owes a look
+
+function hiddenSince(doc, nowMs, seen) {
+  let since = null;
+  const look = () => { const was = since; since = doc && doc.visibilityState === 'hidden' ? since ?? nowMs() : null; if (was !== null && since === null) seen(); };
+  if (doc && doc.addEventListener) doc.addEventListener('visibilitychange', look);
+  look();
+  return () => (since === null ? 0 : nowMs() - since);
+}
+
+function exchangeResumeArgs({ vault, session, walletFor, openPhrase, forgetPhrase, held = () => null }) {
+  const phrase16 = String((session && session.getItem('arena.player.seed')) || '').slice(0, 16) || null;
+  const seeds = () => JSON.parse(vault.getItem('arena.seeds') || '[]');
+  const takeUnnamed = (() => { try { return seeds().length <= 1; } catch { return false; } })();
+  return { storage: vault, keys: Object.keys(vault).filter((x) => x.startsWith(ECASH_EXCHANGE_PREFIX)), phrase16, takeUnnamed, walletFor,
+    walletForPhrase: async (h16, fid) => {
+      let kept = [];
+      try { kept = seeds(); } catch { /* none kept */ }
+      const hex = (kept.map((x) => String((x && x.hex) || '').toLowerCase()).find((x) => /^[0-9a-f]{64}$/.test(x) && x.slice(0, 16) === h16)) || null;
+      if (!hex) throw new Error('phrase ' + h16.slice(0, 8) + ' is not kept in this browser: its exchange is left for its own tab');
+      return openPhrase(hex, fid);
+    },
+    onHold: (h16) => { const here = held(); if (here) here.add(h16); },
+    leavePhrase: (h16, o) => {
+      const here = held() || new Set();
+      if (o && o.late) { if (!here.has(h16) && forgetPhrase) forgetPhrase(h16); return; }
+      here.delete(h16);
+      if (forgetPhrase) forgetPhrase(h16);
+    } };
+}
+
+function createMovedOn({ storage, keys, phrase16, takeUnnamed = () => false, seatsOf = () => [], walletFor, intoFor, busy = () => false,
+  resume = resumeEcashExchanges, look = lookForMoved, onLook, onLooked = () => {}, say = () => {}, fetcher, openMs = MOVED_ON_OPEN_MS, wait = (ms) => new Promise((ok) => setTimeout(ok, ms)),
+  nowMs = () => Date.now(), later = (fn, ms) => { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; }, cancel = (t) => clearTimeout(t), doc = null }) {
+  const wanted = new Set(), again = new Map();   // again: federation -> { mine, step, at, lost }; `lost`: a try that fell due while long hidden
+  const hidden = hiddenSince(doc, nowMs, () => {
+    for (const a of again.values()) if (a.lost) { a.at = Math.max(nowMs(), a.lost + MOVED_ON_AGAIN_MS[0]); a.lost = 0; }
+    arm();
+  });
+  let running = null, timer = null;
+  const tab = () => (phrase16() ? String(phrase16()).slice(0, 16) : null);
+  const free = async () => { for (let i = 0; busy(); i++) { if (i >= MOVED_ON_WAIT_TRIES) return false; await wait(MOVED_ON_WAIT_MS); } return true; };
+  const due = (federation, mine, seats) => keys().filter((k) => {
+    if (!String(k).startsWith(ECASH_EXCHANGE_PREFIX)) return false;
+    const rec = readEcashTransfer(storage(), k);
+    if (!rec || (rec.from !== federation && rec.to !== federation)) return false;
+    if (rec.fromKey ? rec.fromKey !== mine : !takeUnnamed()) return false;
+    return !!rec.seat || seats.length > 0 || rec.neverHanded || !['handed', 'reclaiming'].includes(rec.state);
+  });
+  const opened = (mine) => (fid) => new Promise((ok, no) => {
+    const timer = setTimeout(() => no(new Error(`the wallet of federation ${String(fid).slice(0, 8)} did not open in ${openMs / 1000} s`)), openMs);
+    Promise.resolve().then(() => walletFor(fid, mine)).then((w) => { clearTimeout(timer); ok(w); }, (e) => { clearTimeout(timer); no(e); });
+  });
+  const once = async (federation) => {
+    let gaveUp = !await free();   // listed only now: a record a join or a move is making is its maker's
+    const mine = tab(), seats = seatsOf() || [];
+    for (const key of gaveUp ? [] : due(federation, mine, seats)) {
+      if ((gaveUp = !await free())) break;
+      try {
+        const rows = await resume({ storage: storage(), keys: [key], seats, fetcher, walletFor: opened(mine), intoFor, phrase16: mine, takeUnnamed: takeUnnamed(), locks: null });
+        for (const r of rows || []) { say(r); if (r.looked) onLooked(r); }
+      } catch (e) { say({ key, ok: false, why: e && e.message ? e.message : String(e) }); }
+    }
+    const owed = gaveUp ? [] : due(federation, mine, seats);
+    if (owed.length && !(gaveUp = !await free())) {
+      await look({ storage: storage(), keys: owed, phrase16: mine, takeUnnamed: takeUnnamed(), walletFor: opened(mine), intoFor, onLook, onLooked });
+    }
+    plan(federation, mine, seats, gaveUp);
+  };
+  const plan = (federation, mine, seats, gaveUp) => {
+    const a = again.get(federation);
+    if (!a || a.mine !== mine) return;
+    let claimed = Infinity, owes = false;
+    for (const key of due(federation, mine, seats)) {
+      const rec = readEcashTransfer(storage(), key);
+      if (!rec || rec.quiet || (MOVED_ON_OVER.includes(rec.state) && !rec.look)) continue;
+      if (rec.receivingAtMs && nowMs() - Number(rec.receivingAtMs) < ECASH_RECEIVE_CLAIM_MS) claimed = Math.min(claimed, Number(rec.receivingAtMs) + ECASH_RECEIVE_CLAIM_MS + 1000);
+      else owes = true;
+    }
+    const step = owes ? nowMs() + MOVED_ON_AGAIN_MS[gaveUp ? 0 : Math.min(a.step, MOVED_ON_AGAIN_MS.length - 1)] : Infinity;
+    const at = Math.min(claimed, step);
+    a.lost = 0;
+    a.at = at === Infinity ? 0 : at;
+    if (!gaveUp && owes && step <= claimed) a.step++;
+    arm();
+  };
+  const arm = () => {
+    if (timer !== null) cancel(timer);
+    timer = null;
+    const furthest = nowMs() + MOVED_ON_AGAIN_MS.at(-1);
+    for (const a of again.values()) if (a.at > furthest) a.at = furthest;
+    const at = Math.min(...[...again.values()].map((a) => a.at || Infinity));
+    if (at !== Infinity) timer = later(fire, Math.max(0, at - nowMs()));
+  };
+  const fire = () => {
+    timer = null;
+    for (const [federation, a] of again) {
+      if (!a.at || a.at > nowMs()) continue;
+      const fell = a.at;
+      a.at = 0;
+      if (tab() !== a.mine) continue;
+      if (hidden() > MOVED_ON_HIDDEN_MS) { a.lost = fell; continue; }
+      wanted.add(federation);
+    }
+    arm();
+    if (wanted.size) start();
+  };
+  const start = () => running || (running = (async () => {
+      await null;   // `running` stands before the first record is asked
+      while (wanted.size) {
+        const [next] = wanted; wanted.delete(next);
+        try { await once(next); } catch (e) { try { say({ key: '', ok: false, why: e && e.message ? e.message : String(e) }); } catch { /* the console is not the money */ } }
+      }
+      running = null;
+    })());
+  return (federation) => {
+    again.set(String(federation), { mine: tab(), step: 0, at: 0, lost: 0 });
+    arm();
+    wanted.add(String(federation));
+    return start();
+  };
 }
 
 // ---- arena-protocol/src/round-result.js
@@ -39117,8 +39702,10 @@ const fedWords = (row, loads) => {
   }
   return ` in federation ${fid.slice(0, 8)}` + (f && typeof f.load === 'number' ? ` (load ${f.load.toFixed(2)}${why})` : '');
 };
+const seatsUnnamed = (s) => !(s.game || []).length && !(s.settlement || []).length;
+
 function approvalFacts(row, census = null) {
-  if (!row || !row.seating || row.seating.state !== 'named') return { pending: true };
+  if (!row || !row.seating || row.seating.state !== 'named' || seatsUnnamed(row.seating)) return { pending: true };
   const opOf = new Map();
   for (const e of census || []) {
     const k = e && e.pubkey ? (e.pubkey instanceof Uint8Array ? toHex(e.pubkey) : String(e.pubkey)).toLowerCase() : null;
@@ -39179,10 +39766,11 @@ function lobbyLine(row, nowMs = Date.now(), { loads = null, census = null, tooOl
     + (row.phase === 'open' && !row.joinable ? ` - waiting for ${row.needed - row.signerNodesAgree} more` : '');
   const counts = row.said.map((c) => `${c.joined} joined, ${c.playing} playing (says ${c.node})`).join('; ');
   const who = row.names && row.names.length ? ` · players: ${row.names.map((n) => n.name).join(', ')}` : '';
-  const seat = !row.seating ? '' : row.seating.state === 'named'
+  const unnamed = !!row.seating && row.seating.state === 'named' && seatsUnnamed(row.seating);
+  const seat = !row.seating ? '' : row.seating.state === 'named' && !unnamed
     ? ` · seats: ${row.seating.settlement.length}${row.seating.drawn ? ` of ${row.seating.drawn.settlement} drawn` : ''} (${row.seating.settlement.map((k) => k.slice(0, 8)).join(', ')})`
     : row.seating.state === 'equivocated' ? ' · two certificates: the round is void' : ' · seats not named yet';
-  const approval = row.free ? '' : approvalWords(approvalFacts(row, typeof census === 'function' ? census(row.contract) : census),
+  const approval = row.free || unnamed ? '' : approvalWords(approvalFacts(row, typeof census === 'function' ? census(row.contract) : census),
     typeof tooOld === 'function' ? (row.contract && row.contract.censusRoot ? tooOld(row.contract) : []) : tooOld || []);
   const entries = row.free ? null : (typeof census === 'function' ? census(row.contract) : census);
   const ceiling = !entries || !entries.length || !row.contract ? '' : ceilingWords(stakeWithinCeiling({ entries, stakeSats: row.stakeMsat / 1000n }), row.contract);
@@ -39235,7 +39823,7 @@ async function roundSeatedNow(row, { fetcher = fetch, ms = SEATED_ASK_MS } = {})
     });
   });
 }
-const rowAsSeated = (row) => ({ ...row, seating: { ...row.seating, state: 'named' }, joinable: row.phase === 'open' && row.signerNodesAgree >= row.needed });
+const rowAsSeated = (row) => ({ ...row, seating: { game: [], settlement: [], drawn: null, ...row.seating, state: 'named' }, joinable: row.phase === 'open' && row.signerNodesAgree >= row.needed });
 
 function unplayableWindowLine({ unoffered = [], offered = [], nowMs = Date.now(), periodMs = 0 } = {}) {
   const open = (xs) => xs.filter((r) => r && Number(r.entryCloseMs) > nowMs).sort((a, b) => Number(a.entryCloseMs) - Number(b.entryCloseMs));
@@ -43483,6 +44071,7 @@ function tileWords({ tapped = null, committee = null, join = null, wait = '', no
     if (/played all \d+ attempts/.test(String(join.why || ''))) return { words: 'You played all of today\u2019s attempts. Come back tomorrow for a new round.', done: null, of: 0, busy: false, bad: false };
     const back = notTakenWords(join.why, { free: join.free === true, locked: typeof join.locked === 'boolean' ? join.locked : null, entry: join.entry || null }); if (back) return { words: `${back}. Tap to play the next round.`, done: null, of: 0, busy: false, bad: true };
     if (/^(No node this page knows confirms this round|This round does not count all nodes of the network)\./.test(join.why || '')) return { words: join.why, done: null, of: 0, busy: false, bad: true };   // kanban #8013: said as it is
+    if (/^(This page was asleep while you waited|Your deposit is in your wallet)\./.test(join.why || '')) return { words: join.why, done: null, of: 0, busy: false, bad: true };   // kanban #8340: said as they are (SLEPT_WORDS, SLEPT_PAID_WORDS)
     return { words: `Could not start: ${String(join.why || 'the round did not take you').replace(/\.+$/, '')}. Tap to try again.`, done: null, of: 0, busy: false, bad: true };
   }
   if (here && join.lockWait) return { words: String(join.lockWait), done: step.done, of: step.of, busy: true, bad: false };
@@ -43609,6 +44198,77 @@ function confirmWorkingWords({ raw = '', startedMs = 0, nowMs = Date.now(), kind
   const out = { title: kind === 'stake' ? 'Entering your round \u2026' : 'Placing your order \u2026', line: words + ' \u2026' + (s >= 1 ? ' ' + s + ' s' : '') };
   if (moving || arriving) out.note = 'Your sats are in another federation than this round\u2019s; moving them can take a minute or two. Nothing is spent until your stake is locked.';
   return out;
+}
+
+// ---- arena-client/src/tile-start-again.js
+const WAIT_SLEPT_MS = 90000;
+const sleptPast = (lastMs, nowMs) => typeof lastMs === 'number' && lastMs > 0 && nowMs - lastMs > WAIT_SLEPT_MS;
+const SLEPT_WORDS = 'This page was asleep while you waited. Nothing was staked. Tap to try again.';
+const SLEPT_PAID_WORDS = 'Your deposit is in your wallet. Nothing was staked. Tap to play.';   // the join asked for a deposit and the wallet covers the stake now
+
+function sleepWatch({ on = {}, now = () => Date.now(), every = (f) => setInterval(f, 1000) } = {}) {
+  if (on.ARENA_SLEEP) return on.ARENA_SLEEP;
+  let last = now(), sleeps = 0;
+  const mark = () => { const t = now(); if (sleptPast(last, t)) sleeps += 1; last = t; return sleeps; };
+  every(mark);
+  return (on.ARENA_SLEEP = { mark, sleptSince: (m) => typeof m === 'number' && mark() !== m });
+}
+
+const SLEPT_NEXT_WORDS = SLEPT_WORDS.replace('try again', 'play the next one');
+
+function lookAwake(watch, own, reuse, no) { if (watch && watch.sleptSince(own.sleepMark) && !reuse) throw no((own.depositAsked && SLEPT_PAID_WORDS) || SLEPT_WORDS); }
+
+const sleptSincePress = (win, mark, press, round) => mark !== undefined && win.ARENA_SLEEP.sleptSince(mark) && !(!press.chosen && win.ARENA_ROUND_BEGUN && win.ARENA_ROUND_BEGUN(round));
+
+function sleptPick(win, want, id) {
+  const why = win.ARENA_STAKE_WORDS(id, SLEPT_NEXT_WORDS), j = win.ARENA_JOIN; want.dropped = true;
+  if (!(win.ARENA_HOSTED_ROUND && win.ARENA_HOSTED_ROUND(id, { no: why }))) win.ARENA_HOSTED_WANT = null;
+  if (!j || j.state === 'refused' || (j.finding && j.round === id)) win.ARENA_JOIN = { state: 'refused', stage: '', round: id, kindKnown: false, why };
+}
+
+function sleptWaitWords(target, tapped) {
+  const said = target ? SLEPT_NEXT_WORDS : SLEPT_WORDS;
+  return tapped ? said : said.replace('Nothing was staked', 'No new stake was made');   // no round known: an earlier stake may be out
+}
+
+// ---- arena-client/src/round-link.js
+
+
+const roundOf = (location) => (new URLSearchParams(location.search.replace(/^\?/, '')).get('round') || '').toLowerCase();
+
+async function backFromRoundLink({ win, location, history, gameOnly, showLobby }) {
+  win.ARENA_LINK_AUTOPLAY = true;   //: no round in the address any more, as a load without one
+  const q = new URLSearchParams(location.search.replace(/^\?/, ''));
+  q.delete('round'); q.delete('play');
+  history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q.toString() : ''));
+  if (!(await showLobby())) { history.replaceState(null, '', location.pathname + gameOnly()); await showLobby(); }
+}
+
+async function sleptOnOwnLink(page) {
+  const { win, location, read } = page, id = roundOf(location);
+  let at = 0;
+  try { const [r, t] = String(read('arena.ownRoundLink.at') || '').split(':'); if (r === id && read('arena.ownRoundLink') === id) at = Number(t); } catch { at = 0; }
+  if (!sleptPast(at, Date.now()) || win.ARENA_ROUND_BEGUN(id)) return false;
+  console.log(`[arena] #8340 round link ${id.slice(0, 16)}: loaded ${Math.round((Date.now() - at) / 1000)} s after its press, the lobby, no join`);
+  await backFromRoundLink(page);
+  win.ARENA_JOIN = { state: 'refused', why: win.ARENA_STAKE_WORDS(id, SLEPT_WORDS), stage: '', round: id, kindKnown: false, free: false, stakeSats: 0, next: false };
+  return true;
+}
+
+async function roundLinkConfirmed(page, outOfLobby) {
+  const { win, location, read } = page, linked = roundOf(location);
+  if (/^[0-9a-f]{64}$/.test(linked) && win.ARENA_LINK_CONSENT !== linked) {
+    let own = false; try { own = read('arena.ownRoundLink') === linked; } catch { own = false; }
+    let pressed = own;
+    if (!own && !(outOfLobby.includes(win.ARENA_SITE_GAME) && !win.ARENA_ROUND_BEGUN(linked))) { try { pressed = win.confirm(`Join round ${linked.slice(0, 8)} from this link?\n\nA paying round locks its stake from your wallet. Cancel opens the lobby.`); } catch { pressed = false; } }
+    if (pressed) { win.ARENA_LINK_CONSENT = linked; if (!own) win.ARENA_LINK_PRESSED = linked; }
+    else {
+      console.log(`[arena] round link ${linked.slice(0, 16)} not confirmed: the lobby, no join`);
+      await backFromRoundLink(page);
+      return false;
+    }
+  }
+  return true;
 }
 
 // ---- arena-protocol/src/pocket.js
@@ -43873,9 +44533,10 @@ function walletOriginOf(u) {
 
 const LOGIN_ORIGINS = Object.freeze(['https://arena-verify.github.io']);
 const nearHost = (u) => { try { return /^(localhost|127\.0\.0\.1|\[::1\])$|\.localhost$/.test(new URL(String(u)).hostname); } catch { return false; } };
+const ownCopy = (u) => { try { return /^(localhost|127\.0\.0\.1)$/.test(new URL(String(u)).hostname); } catch { return false; } };
 function ourLogin(u, here = globalThis.location ? globalThis.location.href : '') {
   const o = walletOriginOf(u);
-  return !!o && (LOGIN_ORIGINS.includes(o) || (nearHost(o) && nearHost(here)));
+  return !!o && (LOGIN_ORIGINS.includes(o) || ownCopy(o) || (nearHost(o) && nearHost(here)));
 }
 
 function trustedFile(trusted, file) {
@@ -44024,7 +44685,9 @@ function walletFrameServer({ nodes, parentOrigin, wallet, identity, committeeOf,
   async function fundPocket(c, rid, ridHex, amount, session, n, hexContract, confirms, askedMs) {   // kanban #5382: the body of pocket.fund once its place is taken
       const cm = await committeeOf(c, ridHex);
       if (!cm || !cm.ok) return refuse(`the round's seats could not be checked: ${(cm && cm.why) || 'no answer'}`);
-      if (typeof cm.mostMsat === 'function' && amount.amountMsat > cm.mostMsat(hoster)) return refuse(POCKET_HOST_FULL, { full: true });
+      const most = typeof cm.mostMsat === 'function' ? cm.mostMsat(hoster) : null;
+      if (most !== null && most <= 0n) return refuse(POCKET_HOSTER_NO_BOND, { noBond: true });   // kanban #8420: not full - it has no bond at all
+      if (most !== null && amount.amountMsat > most) return refuse(POCKET_HOST_FULL, { full: true });
       const rk = roundKeyOf(rid, n);
       const claimKey = keys && typeof keys.claimKey === 'function' ? keys.claimKey(fromHex(hoster)).pubkey : identity.pubkey;
       const askRow = `ask:${ridHex}:${n}`, askedAt = Number((ledger.get(askRow) || {}).issuedMs) || 0, again = askedAt > 0 && now() >= askedAt && now() - askedAt < POCKET_ISSUE_SKEW_MS - 15000;
@@ -44606,7 +45269,21 @@ const SEED_KEY = 'arena.player.seed', FROM_KEY = 'arena.player.seed.from';
 const HEX64P = /^[0-9a-f]{64}$/;
 
 const POCKET_BACK_PREFIX = 'arena.pocket.back.';
-const pocketBackKeys = (storage, player) => Array.from({ length: Number(storage && storage.length) || 0 }, (_, i) => storage.key(i)).filter((k) => k && k.startsWith(`${POCKET_BACK_PREFIX}${String(player).slice(0, 16)}.`));
+const keysUnder = (storage, prefix, player = null) => Array.from({ length: Number(storage && storage.length) || 0 }, (_, i) => storage.key(i)).filter((k) => k && k.startsWith(player === null ? prefix : `${prefix}${String(player).slice(0, 16)}.`));
+const pocketBackKeys = (storage, player) => keysUnder(storage, POCKET_BACK_PREFIX, player);
+const POCKET_CAME_PREFIX = 'arena.pocket.came.';
+const cameKeyOf = (backKey) => POCKET_CAME_PREFIX + String(backKey).slice(POCKET_BACK_PREFIX.length);
+const readCame = (storage, key) => { try { const c = JSON.parse(storage.getItem(key));
+  return c && c.v === 1 && typeof c.ecash === 'string' && /^\d+$/.test(String(c.msat)) && (c.low === null || /^\d+$/.test(String(c.low))) && Number.isFinite(c.atMs) ? c : null; } catch { return null; } };
+
+function keepForMain({ storage, player, ecash, msat, from, fed = null, nowMs = Date.now() }) {
+  const held = pocketBackKeys(storage, player).find((k) => (readEcashTransfer(storage, k) || {}).ecash === ecash);
+  if (held) return held;
+  const key = `${POCKET_BACK_PREFIX}${String(player).slice(0, 16)}.${nowMs}.welcome`;
+  const rec = moveEcashTransfer(storage, key, null, 'intent', { at: nowMs, from, ...(fed ? { fed } : {}) });
+  moveEcashTransfer(storage, key, rec, 'kept', { ecash, msat: String(msat) });
+  return key;
+}
 
 const POCKET_FREE_WORDS = Object.freeze({ norounds: 'No node has a game for sats right now. Your sats are safe in your wallet, and the free games are open.',
   paused: 'Games for sats are paused. Your sats are safe in your wallet, and the free games are open.' });
@@ -44680,8 +45357,13 @@ async function pocketOrderTooHigh(contract, stakeMsat, needOf) {
   return `The highest stake for one order in this round is ${sat} sat. Nothing was paid.`;
 }
 
+const FOR_MAIN_WAIT_MS = 20000;
+const FOR_MAIN_LAND_MS = 60000;
+const FOR_MAIN_RESTORE_MS = 5 * 60000;
+
 const LANDING_MS = 60000;
-function pocketLobby({ client, sessionSeedHex, curve, verify, now = () => Date.now(), storage = null, sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)) }) {
+const CAME_OLD_MS = 3600000;
+function pocketLobby({ client, sessionSeedHex, curve, verify, now = () => Date.now(), storage = null, sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)), onWelcome = () => {} }) {
   const session = sessionKeyOf(sessionSeedHex, curve);
   let hello = null;
   const endOf = new Map();   // round hex -> the round's end (ms), from the contract its pocket was funded for
@@ -44692,15 +45374,19 @@ function pocketLobby({ client, sessionSeedHex, curve, verify, now = () => Date.n
     return hello;
   };
   let landing = [];
-  const handBack = async (player) => {
+  const firstHeld = new Map();   // record key -> what the main wallet held at the first ask of this page: an ask whose answer was lost may have taken the notes
+  const handBack = async (player, known = null) => {
     let last = null;
     for (const key of pocketBackKeys(storage, player)) {
       const rec = readEcashTransfer(storage, key); if (!rec || rec.state !== 'kept') continue;
-      let held = null, again = false;   // `again`: taken at an earlier hand-over, so its balance has them already
+      const welcome = rec.from === 'faucet welcome', first = firstHeld.get(key) ?? (/^\d+$/.test(String(rec.receivingHeldMsat ?? '')) ? BigInt(rec.receivingHeldMsat) : null);
+      let held = null, again = false;   // `again`: taken at an earlier hand-over
       last = await receiveKeptEcash({ storage, key, rec, nowMs: now, holds: async () => { const b = await client.balance(); held = b && b.ok ? BigInt(b.mainMsat) : null; return held; },
-        receive: async (ecash) => { const r = await client.receive(ecash, null); if (r && r.ok) { again = r.state === 'AlreadyReceived'; return JSON.stringify({ state: 'Success', msat: rec.msat }); }
+        receive: async (ecash) => { if (!firstHeld.has(key) && (first ?? held ?? known) !== null) firstHeld.set(key, first ?? held ?? known);
+          const r = await client.receive(ecash, null); if (r && r.ok) { again = r.state === 'AlreadyReceived';
+            if (welcome) { try { onWelcome(key, rec, { low: again ? first ?? held : held ?? known, blind: again && first === null }); } catch { /* the words are not the money */ } } return JSON.stringify({ state: 'Success', msat: rec.msat }); }
           if (r && (r.state === 'Rejected' || /: Rejected$/.test(String(r.why)))) return '{"state":"Rejected"}'; throw new Error((r && r.why) || 'the wallet did not take the notes'); } });
-      if (last.ok && !last.short && !again && held !== null && /^\d+$/.test(String(rec.msat))) landing.push({ msat: BigInt(rec.msat), held, atMs: now() });
+      if (last.ok && !last.short && !again && !welcome && held !== null && /^\d+$/.test(String(rec.msat))) landing.push({ msat: BigInt(rec.msat), held, atMs: now() });
       if (last.retry && !last.busy) break;   // the frame is away or restoring: later
     }
     return last;
@@ -44723,7 +45409,7 @@ function pocketLobby({ client, sessionSeedHex, curve, verify, now = () => Date.n
       landing = landing.filter((x) => now() - x.atMs < LANDING_MS && !(main !== null && main > x.held));
       return landing.reduce((t, x) => t + x.msat, 0n);
     },
-    async handBack() { if (!storage) return null; const h = await client.hello(); return h && h.ok && !h.restoring ? handBack(h.player) : null; },
+    async handBack(known = null) { if (!storage) return null; const h = await client.hello(); return h && h.ok && !h.restoring ? handBack(h.player, known) : null; },
     async fund({ contractHex, needMsat, receive, order = 0, full = null }) {
       const pays = pocketPaysRound(contractHex);   // kanban #5412: an older round is not asked of the frame
       if (!pays.ok) return { ok: false, why: pays.why };
@@ -44732,7 +45418,7 @@ function pocketLobby({ client, sessionSeedHex, curve, verify, now = () => Date.n
       const h = await who();
       if (!h || !h.ok || !HEX64P.test(String(h.player || ''))) return { ok: false, why: `the wallet is not ready: ${(h && h.why) || 'no answer'}` };
       const r = await client.fund({ contract: String(contractHex), needMsat: String(needMsat), session, order });
-      if (!r || !r.ok) return { ok: false, why: (r && r.why) || 'the wallet did not answer', full: !!(r && r.full), ...(r && r.funded ? { funded: true } : {}), ...(r && r.next ? { next: true } : {}) };
+      if (!r || !r.ok) return { ok: false, why: (r && r.why) || 'the wallet did not answer', full: !!(r && r.full), ...(r && r.noBond ? { noBond: true } : {}), ...(r && r.funded ? { funded: true } : {}), ...(r && r.next ? { next: true } : {}) };
       const st = pocketStands(r, { player: h.player, session, verify, nowMs: now() });
       if (!st.ok) {
         let back = null; try { back = await client.giveBack(r.round, r.ecash, session, r.order); } catch { back = null; }
@@ -45024,23 +45710,61 @@ function startPocketLobby({ win = globalThis.window, doc = globalThis.document, 
   const seen = (b) => { if (!b || !b.ok || b.mainMsat === undefined) return; if (mainWas !== null && mainWas !== String(b.mainMsat)) used(); mainWas = String(b.mainMsat); };
   const read = async () => {
     if (!m || !m.state.paired) return last;
-    const b = await m.client.balance(quiet ? !!quiet() : undefined, holding()); last = b; seen(b);
+    const b = await m.client.balance(quiet ? !!quiet() : undefined, holding()); last = b; if (b && b.ok) lastMain = BigInt(b.mainMsat); seen(b);
     try { onBalance(b); } catch { /* the page's own fault */ }
     return b;
   };
-  let last = null;
+  let last = null, lastMain = null;   // lastMain: the newest main balance that was answered
   const onLateReturn = (round, r) => { console.log(`[arena] #5841 round ${String(round).slice(0, 8)}: its stake came after the join had given up: ${r && r.ok ? 'back in the main wallet' : `the wallet takes it back itself within three minutes (${(r && r.why) || 'no answer'})`}`); after(r); };
   m = mount({ doc, win, store: local, onLateReturn, onState: (st) => { try { onState(st); } catch { /* the page's own fault */ }
     if (!st.paired && st.stopped) { last = { ok: false, why: st.stopped, stopped: true }; try { onBalance(last); } catch { /* the page's own fault */ } }
     if (st.paired && (!last || last.stopped)) read(); } });
   if (!m) return null;
   used();
+  const watched = new Set(), came = [], coming = new Map(), gaveUp = new Set(); let tellWelcome = null;   // all by the mark's key; coming: { home, done }, the welcomes this tab watches
+  const cameKeys = (player = null) => keysUnder(local, POCKET_CAME_PREFIX, player).filter((k) => readCame(local, k));
+  const old = (mark) => Date.now() - mark.atMs > CAME_OLD_MS;
+  const putCame = (ck, mark) => { try { local.setItem(ck, JSON.stringify(mark)); return true; } catch { return false; } };
+  const counted = async (ck, mark, kept) => {
+    let low = mark.low === null ? null : BigInt(mark.low);
+    for (const slow = Date.now() + FOR_MAIN_LAND_MS; !gone; await new Promise((res) => setTimeout(res, Date.now() < slow ? 500 : 5000))) {
+      const told = kept ? readCame(local, ck) : null;   // before the read: another tab may write a lower one, seen after this tab's balance was answered
+      const b = await read().catch(() => null), now = kept ? readCame(local, ck) : null;
+      if (gone) break;
+      if (kept && !now && !gaveUp.has(ck)) return { home: true, mine: false };
+      if (!b || !b.ok) continue;
+      const main = BigInt(b.mainMsat);
+      if (told && told.low !== null && (low === null || BigInt(told.low) < low)) low = BigInt(told.low);
+      if ((low !== null && main > low) || (mark.blind && main >= BigInt(mark.msat))) { if (now) local.removeItem(ck); return { home: true, mine: true }; }
+      if (low === null || main < low) { low = main; if (now) putCame(ck, { ...now, low: String(low) }); }
+    }
+    return { home: false };
+  };
+  const watchCame = (ck, mark, kept = true) => {
+    if (coming.has(ck)) return coming.get(ck).home;
+    const c = { done: false }; coming.set(ck, c);
+    c.home = counted(ck, mark, kept).then(({ home, mine }) => { if (home && mine && !watched.has(ck)) { if (tellWelcome) tellWelcome(mark); else came.push(mark); } c.done = true; return home; });
+    return c.home;
+  };
+  const onWelcome = (key, rec, { low, blind }) => {
+    const ck = cameKeyOf(key), before = readCame(local, ck);   // a page that ended between the mark and the record's end: its mark holds
+    const mark = before || { v: 1, ecash: rec.ecash, msat: String(rec.msat), from: rec.from, ...(rec.fed ? { fed: rec.fed } : {}), low: low === null ? null : String(low), ...(blind ? { blind: true } : {}), atMs: Date.now() };
+    watchCame(ck, mark, !!before || putCame(ck, mark));
+  };
+  const watchLeft = () => { for (const ck of cameKeys(owner)) { const mark = readCame(local, ck);
+    if (coming.has(ck) || local.getItem(POCKET_BACK_PREFIX + ck.slice(POCKET_CAME_PREFIX.length)) !== null) continue;
+    if (mark.over || old(mark)) local.removeItem(ck); else watchCame(ck, mark); } };
+  const giveUp = (ck) => { const mark = readCame(local, ck); if (mark && !gone) { gaveUp.add(ck); putCame(ck, { ...mark, over: true }); } };
+  const cameOnWay = () => { let t = 0n; const main = last && last.ok ? BigInt(last.mainMsat) : null;
+    for (const ck of owner ? cameKeys(owner) : []) { const c = readCame(local, ck);
+      if (c.low !== null && !c.blind && Date.now() - c.atMs < LANDING_MS && !(main !== null && main > BigInt(c.low)) && local.getItem(POCKET_BACK_PREFIX + ck.slice(POCKET_CAME_PREFIX.length)) === null) t += BigInt(c.msat); }
+    return t; };
   let inner = null;
   const pocket = () => {
     if (inner) return inner;
     const c = curveOf();
     if (!c || typeof c.pointX !== 'function' || typeof c.verify !== 'function') throw new Error('the page\'s curve is not loaded yet');
-    inner = pocketLobby({ client: m.client, sessionSeedHex: String(session.getItem(SEED_KEY) || '').toLowerCase(), curve: c, verify: c.verify, storage: local });
+    inner = pocketLobby({ client: m.client, sessionSeedHex: String(session.getItem(SEED_KEY) || '').toLowerCase(), curve: c, verify: c.verify, storage: local, onWelcome });
     return inner;
   };
   const keptPhrases = () => { try { const l = JSON.parse(local.getItem('arena.seeds') || '[]'); return Array.isArray(l) ? l : []; } catch { return []; } };
@@ -45063,7 +45787,69 @@ function startPocketLobby({ win = globalThis.window, doc = globalThis.document, 
     if (session.getItem(OTHER_BACK_KEY)) session.removeItem(OTHER_BACK_KEY);
     return null;
   };
-  const handBack = async () => { if (!m.state.paired || await sameRefusal()) return; if (kept().length) { const r = await pocket().handBack(); if (r) read().catch(() => {}); } };
+  const handBack = async () => { if (!m.state.paired || await sameRefusal()) return; watchLeft(); if (kept().length) { const r = await pocket().handBack(lastMain); if (r) read().catch(() => {}); } };
+  let gone = false;
+  const forMain = async ({ storage, key, rec, federation, from, onWay = () => {}, onHome = () => {}, onLate = () => {}, waitMs = FOR_MAIN_WAIT_MS, restoreMs = FOR_MAIN_RESTORE_MS, landMs = FOR_MAIN_LAND_MS, stepMs = 500 }) => {
+    const pause = () => new Promise((res) => setTimeout(res, stepMs));
+    let b = null, end = Date.now() + waitMs, told = false;
+    for (const usual = end, latest = Date.now() + restoreMs; ; await pause()) {
+      try { if (m.state.paired && curveOf()) { b = await read(); if (b && b.ok && HEX64P.test(String(b.federation))) break; } } catch { b = null; }
+      if (b && b.restoring) end = Math.min(Date.now() + waitMs, latest);
+      if (gone || Date.now() >= end) return null;
+      if (!told && Date.now() >= usual) { told = true; try { onLate(); } catch { /* the page's own fault */ } }
+    }
+    if (String(b.federation) !== federation || await sameRefusal().catch(() => true)) return null;
+    if (JSON.stringify(readEcashTransfer(storage, key)) !== JSON.stringify(rec)) return null;
+    let back; try { back = keepForMain({ storage: local, player: owner, ecash: rec.ecash, msat: rec.msat, from, fed: federation }); } catch { return null; }
+    const ck = cameKeyOf(back); watched.add(ck);
+    try { moveEcashTransfer(storage, key, rec, 'none'); } catch { /* moved: a note is paid once */ }
+    try { onWay(); } catch { /* the words are not the money */ }
+    const watch = (async () => {
+      for (;;) {
+        const state = (readEcashTransfer(local, back) || {}).state || null;
+        if (state === null) {
+          const mark = readCame(local, ck);
+          if (!await (coming.has(ck) ? coming.get(ck).home : mark ? watchCame(ck, mark) : true)) return 'gone';
+          try { onHome(); } catch { /* the words */ } return 'home';
+        }
+        if (state === 'refused' || state === 'short' || gone) return state;
+        await pause();
+      }
+    })();
+    handBack().catch(() => {});   // and again by the repeats, here and at the next start
+    let late = null;
+    const said = await Promise.race([watch, new Promise((res) => { late = setTimeout(() => { giveUp(ck); res('kept'); }, landMs); })]);
+    clearTimeout(late);
+    return said === 'refused' ? { ok: false, forMain: true, refused: true, state: said, why: 'the note was spent already' } : { ok: true, forMain: true, state: said === 'home' ? 'home' : 'kept' };
+  };
+  const welcomeKeys = (player = null) => keysUnder(local, POCKET_BACK_PREFIX, player)
+    .filter((k) => { const r = readEcashTransfer(local, k); return !!r && r.from === 'faucet welcome' && r.state === 'kept'; });
+  const keptWelcome = async ({ onWay = () => {}, onLate = () => {}, waitMs = FOR_MAIN_WAIT_MS, restoreMs = FOR_MAIN_RESTORE_MS, landMs = FOR_MAIN_LAND_MS, stepMs = 500 } = {}) => {
+    const pause = () => new Promise((res) => setTimeout(res, stepMs));
+    const later = { ok: false, forMain: true, retry: true, why: 'the wallet at the login page is not ready for it yet' };
+    const marks = (player = null) => cameKeys(player).filter((k) => !readCame(local, k).over && !old(readCame(local, k)));
+    if (!welcomeKeys().length && !marks().length && !coming.size) return null;
+    let player = null, end = Date.now() + waitMs, told = false;
+    for (const usual = end, latest = Date.now() + restoreMs; ; await pause()) {
+      let h = null; try { if (m.state.paired) h = await m.client.hello(); } catch { h = null; }
+      if (h && h.ok && HEX64P.test(String(h.player || ''))) {
+        if (!welcomeKeys(h.player).length && !marks(h.player).length && !coming.size) return null;   // another player's: left alone
+        if (!h.restoring) { player = h.player; break; }
+      }
+      if (h && h.restoring) end = Math.min(Date.now() + waitMs, latest);
+      if (gone || Date.now() >= end) return later;
+      if (!told && Date.now() >= usual) { told = true; try { onLate(); } catch { /* the page's own fault */ } }
+    }
+    if (await sameRefusal().catch(() => true)) return later;
+    const keys = welcomeKeys(player), under = () => welcomeKeys(player).length > 0 || marks(player).length > 0 || [...coming.values()].some((c) => !c.done);
+    if (under()) { try { onWay(); } catch { /* the words are not the money */ } handBack().catch(() => {}); }
+    const since = keys.length ? Date.now() : Math.max(0, ...marks(player).map((k) => readCame(local, k).atMs));
+    for (const late = Math.min(Date.now() + landMs, Math.max(since + landMs, Date.now() + 5000)); under(); await pause()) {
+      if (gone) return later;
+      if (Date.now() >= late) { for (const k of marks(player)) giveUp(k); return { ok: true, forMain: true, state: 'kept' }; }
+    }
+    return keys.some((k) => (readEcashTransfer(local, k) || {}).state === 'refused') ? { ok: false, forMain: true, refused: true, state: 'refused', why: 'the note was spent already' } : { ok: true, forMain: true, state: 'home' };
+  };
   const handed = new Set(); let handing = false;
   const hand = async () => {
     if (handing || !m.state.paired || !m.client.lockOf) return;
@@ -45096,12 +45882,13 @@ function startPocketLobby({ win = globalThis.window, doc = globalThis.document, 
     : 'your wallet at the login page is not connected yet - try again in a moment' });
   const hosterKnown = () => !(m.state.paired && m.state.hoster === null);
   return {
-    mount: m, state: m.state, balance: () => last, read, hosterKnown,
+    mount: m, state: m.state, balance: () => last, read, hosterKnown, forMain, keptWelcome,
+    welcomeHome: (tell) => { tellWelcome = tell; for (const rec of came.splice(0)) tell(rec); },
     free: (round = null) => freeWords(session, round),
     fund: async (o) => (freeWords(session, contractOf(o && o.contractHex)) ? { ok: false, why: freeWords(session) } : m.state.paired ? await sameRefusal() || after(await pocket().fund(o)) : notPaired()),
     spent: async (round, order) => (m.state.paired ? after(await pocket().spent(round, { order })) : notPaired()),
     sweep: async (o) => (m.state.paired ? await sameRefusal() || after(await pocket().sweep(o)) : notPaired()),
-    onWay: () => { let t = 0n; for (const rec of kept()) if (!ecashTransferLanded(rec, last && last.ok ? last.mainMsat : null)) t += ecashTransferMsatInFlight(rec); return t + (inner ? inner.landing(last && last.ok ? last.mainMsat : null) : 0n); },
+    onWay: () => { let t = 0n; for (const rec of kept()) if (!ecashTransferLanded(rec, last && last.ok ? last.mainMsat : null)) t += ecashTransferMsatInFlight(rec); return t + cameOnWay() + (inner ? inner.landing(last && last.ok ? last.mainMsat : null) : 0n); },
     kept: () => kept().length > 0,
     owns,
     deposit: (msat) => (m.state.paired ? m.client.deposit(msat) : Promise.resolve(notPaired())),
@@ -45133,7 +45920,7 @@ function startPocketLobby({ win = globalThis.window, doc = globalThis.document, 
     },
     entrySig: async (round, order, entry) => (m.state.paired ? pocket().entrySig(round, order, entry) : { ...notPaired(), wait: true }),
     connect: (el) => m.overlay(el),
-    stop: () => { clearInterval(timer); clearInterval(idleTimer); },
+    stop: () => { gone = true; clearInterval(timer); clearInterval(idleTimer); },
   };
 }
 
@@ -45245,6 +46032,23 @@ function handedPoint(note) {
 async function tellBorn(client, { note, federation, invite, tell, born = {} }) {
   const g = JSON.parse(await client.guardians()), n = await readBorn({ invite, nominal: Number(g.guardians), threshold: Number(g.threshold) }, { WebSocketCtor: globalThis.WebSocket, ...born });
   if (n > 0) (await tell(note.seed))({ ask: 'born', federation, n });
+}
+
+// ---- arena-client/src/lobby-read.js
+
+
+const lobbyReadAsked = new WeakMap();   // storage -> per wallet asked about in this page: from when it may be asked again
+
+function lobbyReadState(storage, seed, federationId, again = () => {}, ask = {}) {   // ask: readAgainDue's { now, bad }
+  const secret = walletSecretFor(seed, federationId), row = pointRow('pointdue', federationId, secret), copy = () => String(storage.getItem(pointRow('pointread', federationId, secret)));
+  const seen = lobbyReadAsked.get(storage) || lobbyReadAsked.set(storage, new Map()).get(storage);
+  if (!(Date.now() < seen.get(row)) && !readBackOwed(storage, seed)) {
+    let heard = true;
+    seen.set(row, Infinity);
+    readAgainDue(storage, seed, federationId, { ...ask, unheard: () => { heard = false; } }).then((due) => { if (due) { storage.setItem(row, copy()); again(); } }).catch(() => { /* no room, or no relay: not said */ })
+      .finally(() => { if (!heard) seen.set(row, Date.now() + 60_000); });
+  }
+  return storage.getItem(row) === copy() ? 'due' : pocketReadState(storage, seed, federationId) || readFromPoint(storage, seed, federationId);
 }
 
 // ---- arena-client/src/wallet-point.js
@@ -45604,6 +46408,77 @@ async function orderAtSeats({ entry, seats, fetcher = fetch, timeoutMs = 5000 })
   return { entry, pick: order.pick, limitPrice: order.limitPrice, expiry: Number(order.orderExpiryMs), stakeMsat: Number(order.stakeMsat), cancelled };
 }
 
+// ---- arena-client/src/online-again.js
+
+
+const OPEN_AGAIN_MS = [5000, 15000, 45000, 60000];
+
+function lineOf({ target, online, nodes, get = (url, o) => fetch(url, o), wait = (fn, ms) => setTimeout(fn, ms), atMost = 0 }) {
+  const answers = (node) => new Promise((ok) => {
+    const stop = new AbortController();
+    wait(() => { ok(false); stop.abort(); }, 3000);
+    Promise.resolve().then(() => get(`${String(node).replace(/\/+$/, '')}/health?line=${Date.now()}`, { mode: 'no-cors', cache: 'no-store', signal: stop.signal })).then(() => ok(true), () => ok(false));
+  });
+  const up = () => { try { return online() !== false; } catch { return true; } };
+  const one = async () => {
+    let list = []; try { list = [...(nodes() || [])].slice(0, 7); } catch { /* none known */ }
+    if (!list.length) return false;
+    return new Promise((ok) => { let left = list.length; for (const n of list) answers(n).then((y) => { if (y) ok(true); else if (!--left) ok(false); }); });
+  };
+  return { up, answers: one,
+    async wait(over = () => false) {
+      let back = false, wake = null, late = false;
+      if (atMost) wait(() => { late = true; if (wake) wake(); }, atMost);   // then it is tried anyway (kanban #8890)
+      const heard = () => { back = true; if (wake) wake(); };
+      target.addEventListener('online', heard);
+      try {
+        while (!over() && !back && !late && !up()) {
+          const woken = new Promise((ok) => { wake = ok; });
+          if (await Promise.race([one(), woken.then(() => true)])) return;
+          await Promise.race([woken, new Promise((ok) => wait(ok, 3000))]);
+        }
+      } finally { if (target.removeEventListener) target.removeEventListener('online', heard); }
+    } };
+}
+
+function onlineAgain({ target, open, read, online = () => true, busy = () => false, can = () => true, opened = () => false, nodes = null, get, alive = null, anyway = 0, wait = (fn, ms) => setTimeout(fn, ms) }) {
+  let series = 0, running = false, tries = 0, asked = false;
+  const quiet = (f) => { try { const r = f(); if (r && r.catch) r.catch(() => {}); } catch { /* the next step asks again */ } };
+  const skips = () => { try { return !!busy() || online() === false; } catch { return false; } };
+  const line = nodes ? lineOf({ target, online, nodes, wait, atMost: anyway, ...(get ? { get } : {}) }) : null;
+  const ask = () => {
+    if (skips()) return;   // a game runs in this tab: its frames come first (kanban #3335)
+    quiet(open); quiet(read);
+  };
+  if (line) setLine(line);
+  target.addEventListener('online', () => {
+    if (running) return;
+    running = true; tries = 0; const mine = ++series;
+    giveUpJoins(wait, skips, () => wait(ask, 100), alive);   // the page hears of a join given up a moment later, and only then asks for another
+    wait(() => { if (mine === series) ask(); }, 3000);
+    wait(() => { if (mine === series) { running = false; ask(); } }, 10000);
+    ask();
+  });
+  target.addEventListener('offline', () => { series++; running = false; holdJoins(); });
+  const later = () => {
+    if (asked) return;   // one series only
+    asked = true;
+    wait(() => {
+      let is = false, may = true, up = true, held = false;
+      try { is = !!opened(); may = !!can(); } catch { /* asked */ }
+      if (is) { asked = false; return; }   // open, or on its way: its failure says so again
+      try { held = !!busy(); up = online() !== false; } catch { /* asked */ }
+      const go = (there) => {
+        asked = false;
+        if (!may || held || !there) { later(); return; }
+        tries++; quiet(open); quiet(read);
+      };
+      if (up || !may || held || !line) go(up); else line.answers().then(go, () => go(false));
+    }, OPEN_AGAIN_MS[Math.min(tries, OPEN_AGAIN_MS.length - 1)]);
+  };
+  return { failed: later };
+}
+
 return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          reach: reach, endpointFor: endpointFor, roundCoreHex: roundCoreHex,
          putBackOldNotes: putBackOldNotes, finishOldStores: finishOldStores, usedMarks: usedMarks,
@@ -45680,13 +46555,16 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          handoffHostedRound: handoffHostedRound, handoffRankKey: handoffRankKey, handoffHosters: handoffHosters, handoffPickHoster: handoffPickHoster, handoffProveAt: handoffProveAt, handoffCheck: handoffCheck, handoffMake: handoffMake, handoffEncode: handoffEncode, handoffDecode: handoffDecode, handoffPlayUrl: handoffPlayUrl, handoffBackOf: handoffBackOf, handoffReturnUrl: handoffReturnUrl, handoffReturned: handoffReturned, handoffNotice: handoffNotice, handoffResultLine: handoffResultLine, handoffSignedResult: handoffSignedResult, handoffLeaving: handoffLeaving, handoffRemember: handoffRemember, handoffRecordOf: handoffRecordOf, HANDOFF_NOTICE_MS: HANDOFF_NOTICE_MS, HANDOFF_AUTO_MS: HANDOFF_AUTO_MS, HANDOFF_AUTO_RUNNING_MS: HANDOFF_AUTO_RUNNING_MS, handoffNoticeTimes: handoffNoticeTimes, HANDOFF_VERSION: HANDOFF_VERSION, confirmUrl: confirmUrl, confirmRoundOf: confirmRoundOf, confirmCheck: confirmCheck, confirmWords: confirmWords, choiceWords: choiceWords, confirmAnswer: confirmAnswer, CONFIRM_WHY_MAX: CONFIRM_WHY_MAX, askedEntryVerdict: askedEntryVerdict, confirmOrderMost: confirmOrderMost, confirmCostSats: confirmCostSats, confirmAllowanceSet: confirmAllowanceSet, confirmAllowanceOf: confirmAllowanceOf, confirmAllowanceCovers: confirmAllowanceCovers, confirmAllowanceSpend: confirmAllowanceSpend, CONFIRM_ALLOWANCE_KEY: CONFIRM_ALLOWANCE_KEY, CONFIRM_PRICE_SCALE: CONFIRM_PRICE_SCALE, CONFIRM_KINDS: CONFIRM_KINDS, CONFIRM_REQUEST: CONFIRM_REQUEST, CONFIRM_ANSWER: CONFIRM_ANSWER, CONFIRM_READY: CONFIRM_READY,
          seatsClockOff: seatsClockOff, HANDOFF_PROBE_MS: HANDOFF_PROBE_MS, HANDOFF_HOSTER_GONE_MS: HANDOFF_HOSTER_GONE_MS, HANDOFF_ASKS_PER_MIN: HANDOFF_ASKS_PER_MIN, HANDOFF_FAIL_KEEP_MS: HANDOFF_FAIL_KEEP_MS, handoffReadyAt: handoffReadyAt, handoffNoneReady: handoffNoneReady, HANDOFF_LAST_MS: HANDOFF_LAST_MS, handoffStartByMs: handoffStartByMs, handoffUntilHosted: handoffUntilHosted, handoffPickAny: handoffPickAny, HANDOFF_ALONE_MS: HANDOFF_ALONE_MS, handoffPendingKeep: handoffPendingKeep, handoffPendingOf: handoffPendingOf, handoffPendingDone: handoffPendingDone, handoffMovedLine: handoffMovedLine, handoffWayBack: handoffWayBack, handoffSessionSecret: handoffSessionSecret, handoffSessionPkcs8: handoffSessionPkcs8, HANDOFF_SESSION_TAG: HANDOFF_SESSION_TAG, handoffReturnedVia: handoffReturnedVia, handoffRecordToResume: handoffRecordToResume, handoffRecordsToResume: handoffRecordsToResume, handoffRanksOf: handoffRanksOf, handoffFailover: handoffFailover, handoffHosterFetch: handoffHosterFetch, checkHostingReady: checkHostingReady,
          handoffEntersInGame: handoffEntersInGame,
+         sleptPast: sleptPast, sleepWatch: sleepWatch, SLEPT_WORDS: SLEPT_WORDS, SLEPT_PAID_WORDS: SLEPT_PAID_WORDS,
+         onlineAgain: onlineAgain, lookAwake: lookAwake, sleptSincePress: sleptSincePress, sleptPick: sleptPick, sleptWaitWords: sleptWaitWords, roundLinkConfirmed: roundLinkConfirmed, sleptOnOwnLink: sleptOnOwnLink,
          hostedKinds: hostedKinds, tileSteps: tileSteps, tileWords: tileWords, notTakenWords: notTakenWords, tileTapFree: tileTapFree, hostedPick: hostedPick, hostedEntriesOpen: hostedEntriesOpen, hostedEntryLead: hostedEntryLead, hostedLeaveAtMs: hostedLeaveAtMs, hostedEntryTooLate: hostedEntryTooLate, tooLateBeforeLock: tooLateBeforeLock, lateJoinEntryTooLate: lateJoinEntryTooLate, hostedStay: hostedStay, HOSTED_STAY_WORDS: HOSTED_STAY_WORDS, HOSTED_MOST_LEAD_MS: HOSTED_MOST_LEAD_MS, HOSTED_SLOW_WORDS: HOSTED_SLOW_WORDS, HOSTED_ARRIVING_WORDS: HOSTED_ARRIVING_WORDS, HOSTED_LATE_WORDS: HOSTED_LATE_WORDS, HOSTED_MOVED_WORDS: HOSTED_MOVED_WORDS, HOSTED_GONE_WORDS: HOSTED_GONE_WORDS, meetLeftMs: meetLeftMs, rowSits: rowSits, readTableSits: readTableSits, tableCountsGap: tableCountsGap, nextTables: nextTables, TABLE_COUNTS_KEEP_MS: TABLE_COUNTS_KEEP_MS, TABLE_LEFT_MS: TABLE_LEFT_MS, nextWindowWords: nextWindowWords, loadGame: loadGame, loadRound: loadRound, loadScreen: loadScreen, takesAstc: takesAstc, loadsFirst: loadsFirst, loadWords: loadWords, versionTakesStake: versionTakesStake, hostedNoDay: hostedNoDay, hostedAutoJoin: hostedAutoJoin, hostedPlayLabel: hostedPlayLabel, confirmStakeStarted: confirmStakeStarted, dayRunOf: dayRunOf, hostedResult: hostedResult,
          chainFileAhead: chainFileAhead, gameScripts: gameScripts, tileReadGap: tileReadGap, sharesWithFrames: sharesWithFrames, roundSeatsOf: roundSeatsOf, dayBoardStale: dayBoardStale, DAY_BOARD_KEPT_MS: DAY_BOARD_KEPT_MS, dayBoardsAhead: dayBoardsAhead,
-         FRAME_BACK: FRAME_BACK, FRAME_FROM: FRAME_FROM, frameSpeaks: frameSpeaks, frameBackOf: frameBackOf, FRAME_NEXT: FRAME_NEXT, confirmWorkingWords: confirmWorkingWords, FRAME_SIZE: FRAME_SIZE, frameSizeOf: frameSizeOf, FRAME_UP: FRAME_UP, frameSaysUp: frameSaysUp, frameUpOf: frameUpOf, seatAnswers: seatAnswers, frameWatch: frameWatch,
+         FRAME_BACK: FRAME_BACK, FRAME_FROM: FRAME_FROM, frameSpeaks: frameSpeaks, frameBackOf: frameBackOf, FRAME_NEXT: FRAME_NEXT, confirmWorkingWords: confirmWorkingWords, giveUp: giveUp, WENT_BACK: WENT_BACK, joinDeposit: joinDeposit, droppedJoin: droppedJoin, FRAME_SIZE: FRAME_SIZE, frameSizeOf: frameSizeOf, FRAME_UP: FRAME_UP, frameSaysUp: frameSaysUp, frameUpOf: frameUpOf, seatAnswers: seatAnswers, frameWatch: frameWatch,
          dayEntryOf: dayEntryOf, dayGameOf: dayGameOf, DAY_JOIN_LEAD_MS: DAY_JOIN_LEAD_MS, readDayBoards: readDayBoards, DAY_BOARD_WAIT_MS: DAY_BOARD_WAIT_MS, freshJoinTick: freshJoinTick, dayClockRefusal: dayClockRefusal,
          ecashTransferStep: ecashTransferStep, readEcashTransfer: readEcashTransfer, ecashIsFor: ecashIsFor, moveEcashTransfer: moveEcashTransfer, ecashTransferMsatInFlight: ecashTransferMsatInFlight, ecashTransferLanded: ecashTransferLanded, ecashFaceValue: ecashFaceValue,
-         sendKeptEcash: sendKeptEcash, recoverEcashIntent: recoverEcashIntent, receiveKeptEcash: receiveKeptEcash, advanceEcashExchange: advanceEcashExchange, exchangeEcashInto: exchangeEcashInto, resumeEcashExchanges: resumeEcashExchanges,
-         ECASH_PENDING_PREFIX: ECASH_PENDING_PREFIX, ECASH_EXCHANGE_PREFIX: ECASH_EXCHANGE_PREFIX, ECASH_TRANSFER_STATES: ECASH_TRANSFER_STATES,
+         sendKeptEcash: sendKeptEcash, recoverEcashIntent: recoverEcashIntent, receiveKeptEcash: receiveKeptEcash, advanceEcashExchange: advanceEcashExchange, exchangeEcashInto: exchangeEcashInto, resumeEcashExchanges: resumeEcashExchanges, awaitArrivingExchange: awaitArrivingExchange,
+         exchangeResumeArgs: exchangeResumeArgs, createMovedOn: createMovedOn,
+         ECASH_PENDING_PREFIX: ECASH_PENDING_PREFIX, ECASH_EXCHANGE_PREFIX: ECASH_EXCHANGE_PREFIX, ECASH_JOIN_WAIT_MS: ECASH_JOIN_WAIT_MS, ECASH_JOIN_TO_WAIT_MS: ECASH_JOIN_TO_WAIT_MS, comesSoon: comesSoon, ECASH_TRANSFER_STATES: ECASH_TRANSFER_STATES,
          presentNotes: presentNotes, liquidationKeyFor: liquidationKeyFor, collectLiquidationPayouts: collectLiquidationPayouts, liquidationDoors: liquidationDoors, claimStep: claimStep, roundVerdict: roundVerdict, secureTranscript: secureTranscript,
          nextRoundAfter: nextRoundAfter, nextRoundView: nextRoundView, joiningNextRoundIn: joiningNextRoundIn, costsAgain,
          EXIT_GAME: EXIT_GAME, RESULT_CARD_MS: RESULT_CARD_MS,
@@ -45719,7 +46597,7 @@ return { Client: Client, markState: markState, catchUpCore: catchUpCore,
          entryUnlocks: entryUnlocks, itemUnlocksOf: itemUnlocksOf,
          entryBreakdown: entryBreakdown, pendingWindowLine: pendingWindowLine, payoutWhenWords: payoutWhenWords, savedLockExpiration: savedLockExpiration,
          localHostName: localHostName, keptNodes: keptNodes, putRoomy: putRoomy,
-         useRestorePoints: useRestorePoints, restorePoints: restorePoints, handedPoint: handedPoint, tellBorn: tellBorn, readFromPoint: readFromPoint, pocketMode: pocketMode, nameLeftLocks: nameLeftLocks, pocketLobby: pocketLobby, pocketOrderTooHigh: pocketOrderTooHigh, keepPocketSeed: keepPocketSeed, mountWalletFrame: mountWalletFrame, startPocketLobby: startPocketLobby, frameDepositOffer: frameDepositOffer, framedPlayer: framedPlayer, pocketEntries: pocketEntries,
+         useRestorePoints: useRestorePoints, restorePoints: restorePoints, handedPoint: handedPoint, tellBorn: tellBorn, readFromPoint: readFromPoint, lobbyReadState: lobbyReadState, pocketMode: pocketMode, nameLeftLocks: nameLeftLocks, pocketLobby: pocketLobby, pocketOrderTooHigh: pocketOrderTooHigh, keepPocketSeed: keepPocketSeed, mountWalletFrame: mountWalletFrame, startPocketLobby: startPocketLobby, frameDepositOffer: frameDepositOffer, framedPlayer: framedPlayer, pocketEntries: pocketEntries,
          framedRoundOf: framedRoundOf, noteFramedRound: noteFramedRound, framedSawFinal: framedSawFinal, framedRefused: framedRefused, pocketOrder: pocketOrder, pocketPaidBefore: pocketPaidBefore, pocketNext: pocketNext, collectFramedRound: collectFramedRound, framedHold: framedHold, backByItselfLine: backByItselfLine, earlierLine: earlierLine, EARLIER_HELP: EARLIER_HELP,
          locksForRound: locksForRound, oneRoundNeedMsat: oneRoundNeedMsat, inviteFederationId: inviteFederationId,
          toHex: toHex, fromHex: fromHex };
